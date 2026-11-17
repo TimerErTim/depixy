@@ -1,63 +1,89 @@
-[settings]
-experimental = true
-idiomatic_version_file_enable_tools = ["rust"]
-
-[settings.python]
-default_packages_file = "base-requirements.txt"
-
-[tools]
-# we can activate once 3.14 is officially released
-# python = { version = "3.14" }
-typst = "0.14.2"
-
-
 [env]
-# _.python.venv = { path = "venv", create = true, python = "3.14" } # use a specific python version
-TYPST_ROOT="{{ config_root }}"
-TYPST_FONT_PATHS="{{ config_root }}/resources/fonts/"
-TENSORBOARD_LOG_DIR="{{ config_root }}/out/tensorboard-logs"
-PLAGIARISM_THRESHOLD="0.93"
+TENSORBOARD_LOG_DIR = "{{ config_root }}/out/tensorboard-logs"
+CUDA_PATH = "{{ config_root }}/.cuda-env/cuda_home"
+LD_LIBRARY_PATH = "{{ config_root }}/.cuda-env/nvrtc_lib:/usr/lib/wsl/lib:{{ get_env(name='LD_LIBRARY_PATH', default='') }}"
 
-[tasks."fix:rust"]
-run = "cargo clippy --fix"
-
-[tasks."fmt:rust"]
-run = "cargo fmt --all"
-
-[tasks."run:genetic_evolution"]
+[tasks."setup:cuda"]
+description = "Provision user-local CUDA NVRTC libraries and headers into .cuda-env/ via uv"
 dir = "{{ config_root }}"
-run = "cargo run --release --manifest-path scripts/radiate_config_optimizer/Cargo.toml"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
 
-[tasks."dl:train"]
-dir = "{{ config_root }}"
-run = "cargo run --release --package graph_deeplearning --bin graph_deeplearning"
+CUDA_ENV="{{ config_root }}/.cuda-env"
+PKGS_DIR="$CUDA_ENV/pkgs"
+INCLUDE_DIR="$CUDA_ENV/cuda_home/include"
+NVRTC_LIB_DIR="$CUDA_ENV/nvrtc_lib"
 
-[tasks."build:graph_inference"]
-dir = "{{ config_root }}"
-run = "cargo build --release --package graph_deeplearning --bin run_inference"
+if [[ -f "$INCLUDE_DIR/cuda_fp16.h" && -f "$INCLUDE_DIR/cuda_bf16.h" && -d "$INCLUDE_DIR/cccl/cuda" && -e "$NVRTC_LIB_DIR/libnvrtc.so" ]]; then
+  exit 0
+fi
 
-[tasks."dl:validate"]
-dir = "{{ config_root }}"
-run = "cargo run --release --package graph_deeplearning --bin run_validation"
+mkdir -p "$PKGS_DIR" "$INCLUDE_DIR" "$NVRTC_LIB_DIR"
+uv pip install --target "$PKGS_DIR" \
+  nvidia-cuda-nvrtc-cu12 \
+  nvidia-cuda-runtime-cu12 \
+  nvidia-cuda-cccl-cu12
 
-[tasks."dl:print_model"]
-dir = "{{ config_root }}"
-run = "cargo run --release --package decider-model --bin print_model"
+for src in "$PKGS_DIR/nvidia/cuda_runtime/include/"* "$PKGS_DIR/nvidia/cuda_nvrtc/include/"*; do
+  base="$(basename "$src")"
+  [[ "$base" == "__init__.py" || "$base" == "__pycache__" ]] && continue
+  ln -sfn "$src" "$INCLUDE_DIR/$base"
+done
 
-[tasks."dl:inference"]
-dir = "{{ config_root }}"
-raw = true
-raw_args = true
-run = "cargo run --release --package graph_deeplearning --bin run_inference"
+rm -rf "$INCLUDE_DIR/cccl"
+ln -sfn "$PKGS_DIR/nvidia/cuda_cccl/include" "$INCLUDE_DIR/cccl"
 
-[tasks."annembed:export"]
+for lib in "$PKGS_DIR/nvidia/cuda_nvrtc/lib/"*.so* "$PKGS_DIR/nvidia/cuda_runtime/lib/"*.so*; do
+  [[ -e "$lib" ]] || continue
+  ln -sfn "$lib" "$NVRTC_LIB_DIR/$(basename "$lib")"
+done
+
+ln -sfn "$NVRTC_LIB_DIR/libnvrtc.so.12" "$NVRTC_LIB_DIR/libnvrtc.so"
+if [[ -e "$NVRTC_LIB_DIR/libcudart.so.12" ]]; then
+  ln -sfn "$NVRTC_LIB_DIR/libcudart.so.12" "$NVRTC_LIB_DIR/libcudart.so"
+fi
+"""
+
+[tasks."build"]
+description = "Build all workspace crates with CUDA support"
 dir = "{{ config_root }}"
-run = "cargo run --release --package annembed_export"
+run = "cargo build --workspace --features depixy-train/cuda"
+
+[tasks."test"]
+description = "Run fast CPU workspace tests"
+dir = "{{ config_root }}"
+run = "cargo test --workspace"
+
+[tasks."test:cuda"]
+description = "Run CUDA integration tests on depixy-model and depixy-train"
+depends = ["setup:cuda"]
+dir = "{{ config_root }}"
+run = "cargo test -p depixy-model -p depixy-train --features cuda -- --test-threads=1"
+
+[tasks."train"]
+description = "Run CUDA depixelizer training (forwards extra CLI args)"
+depends = ["setup:cuda"]
+dir = "{{ config_root }}"
+run = 'cargo run --release -p depixy-train --features cuda -- train "$@"'
+
+[tasks."train:smoke"]
+description = "Run bounded CUDA training smoke validation"
+depends = ["setup:cuda"]
+dir = "{{ config_root }}"
+run = "cargo run --release -p depixy-train --features cuda -- train --max-steps 60 --val-every 20 --checkpoint-every 20 --tb-image-every 20"
 
 [tasks."run:tensorboard"]
-description = "Run TensorBoard to visualize the training progress"
-tools."pipx:tensorboard" = "latest"
+description = "Run TensorBoard to visualize training metrics and depixelation samples"
 dir = "{{ config_root }}"
-raw = true
-raw_args = true
-run = "tensorboard --bind_all --logdir {{ env.TENSORBOARD_LOG_DIR }}"
+run = 'uvx --from tensorboard tensorboard --bind_all --logdir "{{ env.TENSORBOARD_LOG_DIR }}" "$@"'
+
+[tasks."fmt:rust"]
+description = "Format all Rust crates"
+dir = "{{ config_root }}"
+run = "cargo fmt --all"
+
+[tasks."clippy:rust"]
+description = "Run Clippy lints across all targets"
+dir = "{{ config_root }}"
+run = "cargo clippy --workspace --all-targets -- -D warnings"

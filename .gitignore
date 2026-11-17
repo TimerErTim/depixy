@@ -1,5 +1,3 @@
-venv/
-*.egg-info/
-__pycache__/
 target/
-web/pkg/
+out/
+.cuda-env/
