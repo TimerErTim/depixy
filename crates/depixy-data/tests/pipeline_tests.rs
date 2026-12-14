@@ -1,5 +1,8 @@
 use depixy_data::DataError;
 use depixy_data::augment::{AugmentConfig, augment_clip};
+use depixy_data::cache::{
+    ClipCacheIndex, downscale_frames_short_side, read_cached_clip, write_cached_clip,
+};
 use depixy_data::degrade::{
     DegradeConfig, apply_jpeg_roundtrip, block_average_frame, degrade_clip,
 };
@@ -8,7 +11,7 @@ use depixy_data::discovery::{
 };
 use depixy_data::loader::{
     ClipBatchData, ClipBatchLoader, DataLoaderConfig, SyntheticClipSource,
-    build_fixed_synthetic_val_batch, build_fixed_val_batch,
+    build_fixed_cached_val_batch, build_fixed_synthetic_val_batch, build_fixed_val_batch,
 };
 use depixy_data::mosaic_detect::{MosaicFilterConfig, analyze_frame_pixelation, is_clip_clean};
 use depixy_data::video::{
@@ -609,4 +612,59 @@ fn test_real_batch_loader_and_fixed_val_batch_when_available() {
     let train_batch = loader.next_batch().expect("real train batch");
     assert_eq!(train_batch.inputs.len(), 2 * 5 * 3 * 128 * 128);
     assert_eq!(train_batch.masks.len(), 2 * 5 * 128 * 128);
+}
+
+#[test]
+fn test_dpxc_clip_cache_roundtrip_and_cached_loader() {
+    let root = temp_dir("dpxc_cache");
+    let train_dir = root.join("train");
+    let val_dir = root.join("val");
+    fs::create_dir_all(&train_dir).unwrap();
+    fs::create_dir_all(&val_dir).unwrap();
+
+    let mut rng = StdRng::seed_from_u64(515);
+    let src = SyntheticClipSource::new(320, 240);
+    let clip0 = src.generate_clean_clip(5, &mut rng).unwrap();
+    let clip1 = src.generate_clean_clip(5, &mut rng).unwrap();
+
+    let scaled0 = downscale_frames_short_side(&clip0, 160).unwrap();
+    assert_eq!(scaled0[0].height, 160);
+    assert_eq!(scaled0[0].width, 213);
+
+    let p0 = train_dir.join("clip_000000.dpxc");
+    let p1 = val_dir.join("clip_000000.dpxc");
+    write_cached_clip(&p0, &scaled0).unwrap();
+    write_cached_clip(&p1, &clip1).unwrap();
+
+    let decoded0 = read_cached_clip(&p0).unwrap();
+    assert_eq!(decoded0, scaled0);
+
+    let cache_idx = ClipCacheIndex::scan(&root).unwrap();
+    assert_eq!(cache_idx.train_clips, vec![p0]);
+    assert_eq!(cache_idx.val_clips, vec![p1]);
+
+    let cfg = DataLoaderConfig {
+        batch_size: 2,
+        seq_len: 4,
+        height: 128,
+        width: 128,
+        num_workers: 2,
+        prefetch_capacity: 2,
+        seed: 77,
+        ..DataLoaderConfig::default()
+    };
+
+    let val1 = build_fixed_cached_val_batch(&cache_idx.val_clips, &cfg, 111).unwrap();
+    let val2 = build_fixed_cached_val_batch(&cache_idx.val_clips, &cfg, 111).unwrap();
+    assert_eq!(val1.inputs, val2.inputs);
+    assert_eq!(val1.targets, val2.targets);
+    assert_eq!(val1.masks, val2.masks);
+    assert_eq!(val1.inputs.len(), 2 * 4 * 3 * 128 * 128);
+
+    let loader = ClipBatchLoader::new_cached(cache_idx.train_clips, cfg).unwrap();
+    let batch = loader.next_batch().unwrap();
+    assert_eq!(batch.inputs.len(), 2 * 4 * 3 * 128 * 128);
+    assert_eq!(batch.masks.len(), 2 * 4 * 128 * 128);
+
+    let _ = fs::remove_dir_all(&root);
 }

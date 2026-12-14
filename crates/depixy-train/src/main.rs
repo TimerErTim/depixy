@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
+use depixy_data::{MosaicFilterConfig, VideoIndex, build_clip_cache, resolve_dataset_dir};
 use depixy_model::{DepixyLossConfig, DepixyModelConfig};
 use depixy_train::{TrainConfig, ValidateConfig, run_training, run_validation};
 
@@ -21,6 +22,8 @@ enum Command {
     Train(TrainArgs),
     /// Evaluate a saved checkpoint on validation batches.
     Validate(ValidateArgs),
+    /// Pre-extract clean native-filtered .dpxc clips to local disk for fast training.
+    PrepareCache(PrepareCacheArgs),
 }
 
 fn default_tb_dir() -> PathBuf {
@@ -35,6 +38,14 @@ struct TrainArgs {
     /// Explicit dataset directory (overrides DEPIXY_DATA_DIR and automatic discovery).
     #[arg(long)]
     data_dir: Option<PathBuf>,
+
+    /// Optional pre-extracted .dpxc clip cache directory (bypasses runtime ffmpeg/NAS streaming).
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+
+    /// Number of background data loader worker threads.
+    #[arg(long, default_value_t = 8)]
+    num_workers: usize,
 
     /// Directory for saving/resuming checkpoints.
     #[arg(long, default_value = "out/checkpoints/default")]
@@ -99,6 +110,10 @@ struct TrainArgs {
     /// Deterministic seed.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+
+    /// Disable FP16 mixed-precision (AMP) Tensor Core acceleration on CUDA.
+    #[arg(long)]
+    no_amp: bool,
 }
 
 #[derive(Args, Debug)]
@@ -106,6 +121,10 @@ struct ValidateArgs {
     /// Explicit dataset directory (overrides DEPIXY_DATA_DIR and automatic discovery).
     #[arg(long)]
     data_dir: Option<PathBuf>,
+
+    /// Optional pre-extracted .dpxc clip cache directory.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
 
     /// Checkpoint to evaluate ('latest' or integer step S).
     #[arg(long, default_value = "latest")]
@@ -138,6 +157,45 @@ struct ValidateArgs {
     /// Deterministic seed.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+
+    /// Disable FP16 mixed-precision (AMP) Tensor Core acceleration on CUDA.
+    #[arg(long)]
+    no_amp: bool,
+}
+
+#[derive(Args, Debug)]
+struct PrepareCacheArgs {
+    /// Explicit dataset directory (overrides DEPIXY_DATA_DIR and automatic discovery).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Output directory for cached train/ and val/ .dpxc shards.
+    #[arg(long, default_value = "out/clip-cache")]
+    out_dir: PathBuf,
+
+    /// Number of clean training clips to extract.
+    #[arg(long, default_value_t = 400)]
+    num_train: usize,
+
+    /// Number of clean validation clips to extract.
+    #[arg(long, default_value_t = 20)]
+    num_val: usize,
+
+    /// Frames per extracted clip.
+    #[arg(long, default_value_t = 5)]
+    seq_len: usize,
+
+    /// Downscale shortest spatial dimension to at most this size (after native mosaic filtering).
+    #[arg(long, default_value_t = 320)]
+    max_side: u32,
+
+    /// Parallel extraction worker threads.
+    #[arg(long, default_value_t = 8)]
+    num_workers: usize,
+
+    /// Deterministic RNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
 }
 
 fn main() -> Result<()> {
@@ -148,6 +206,8 @@ fn main() -> Result<()> {
             let tb_dir = args.tb_dir.unwrap_or_else(default_tb_dir);
             let cfg = TrainConfig {
                 data_dir: args.data_dir,
+                cache_dir: args.cache_dir,
+                amp_f16: cfg!(feature = "cuda") && !args.no_amp,
                 checkpoint_dir: args.checkpoint_dir,
                 tb_dir,
                 resume: args.resume,
@@ -167,7 +227,7 @@ fn main() -> Result<()> {
                 model_config: DepixyModelConfig::default(),
                 loss_config: DepixyLossConfig::default(),
                 use_synthetic_for_test: false,
-                num_workers: 4,
+                num_workers: args.num_workers,
                 run_id: "default".to_string(),
             };
 
@@ -188,6 +248,8 @@ fn main() -> Result<()> {
         Command::Validate(args) => {
             let cfg = ValidateConfig {
                 data_dir: args.data_dir,
+                cache_dir: args.cache_dir,
+                amp_f16: cfg!(feature = "cuda") && !args.no_amp,
                 checkpoint_dir: args.checkpoint_dir,
                 checkpoint: args.checkpoint,
                 tb_dir: args.tb_dir,
@@ -213,6 +275,37 @@ fn main() -> Result<()> {
                 let device = FlexDevice;
                 run_validation::<Flex>(&cfg, &device)?;
             }
+        }
+        Command::PrepareCache(args) => {
+            let dataset_dir = resolve_dataset_dir(args.data_dir.as_deref())?;
+            let index = VideoIndex::scan(&dataset_dir, args.seed)?;
+            eprintln!(
+                "[depixy-cache] Building clip cache in '{}' from '{}' ({} train / {} val videos)",
+                args.out_dir.display(),
+                index.root.display(),
+                index.train_videos.len(),
+                index.val_videos.len()
+            );
+            let stats = build_clip_cache(
+                &index,
+                &args.out_dir,
+                args.num_train,
+                args.num_val,
+                args.seq_len,
+                args.max_side,
+                args.num_workers,
+                args.seed,
+                &MosaicFilterConfig::default(),
+            )?;
+            println!(
+                "out_dir={} train_written={} val_written={} attempts={} rejected={} decode_errors={}",
+                stats.out_dir.display(),
+                stats.train_written,
+                stats.val_written,
+                stats.attempts,
+                stats.rejected_mosaic_or_static,
+                stats.decode_errors
+            );
         }
     }
 

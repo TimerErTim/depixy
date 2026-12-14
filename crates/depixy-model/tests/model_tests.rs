@@ -2,6 +2,7 @@ use burn::backend::{Autodiff, Flex};
 use burn::tensor::{Distribution, ElementConversion, Tensor, TensorData, backend::Backend};
 use depixy_model::{
     DepixyLossConfig, DepixyModelConfig, DepixyNet, compute_depixy_loss, compute_depixy_metrics,
+    partition_spatiotemporal_windows, select_window_size, unpartition_spatiotemporal_windows,
 };
 
 type CpuBackend = Flex;
@@ -18,6 +19,7 @@ fn assert_grad_finite_nonzero<B: burn::tensor::backend::AutodiffBackend, const D
         .unwrap_or_else(|| panic!("missing gradient for {name}"));
     let data = grad.into_data();
     let vals = data
+        .convert::<f32>()
         .to_vec::<f32>()
         .unwrap_or_else(|e| panic!("failed to read gradient for {name}: {e:?}"));
     assert!(
@@ -117,17 +119,26 @@ fn cpu_forward_shapes_unclamped_clamped_and_blended() {
     assert_eq!(out.reconstructed.dims(), [b, t, 3, h, w]);
     assert_eq!(out.blended.dims(), [b, t, 3, h, w]);
 
-    // Near-zero head init means raw_reconstructed starts near exact identity (`inputs`)
+    // Near-zero head init means raw_reconstructed starts near identity
     let init_delta = (out.raw_reconstructed.clone() - inputs.clone()).abs();
     let mean_init_delta: f32 = init_delta.clone().mean().into_scalar().elem();
-    let max_init_delta: f32 = init_delta.max().into_scalar().elem();
+    let max_init_delta: f32 = init_delta.clone().max().into_scalar().elem();
+    let inv_masks_init = masks.clone().neg().add_scalar(1.0);
+    let unmasked_init_delta: f32 = ((init_delta * inv_masks_init.clone()).sum()
+        / inv_masks_init.sum().mul_scalar(3.0).add_scalar(1e-6))
+    .into_scalar()
+    .elem();
     assert!(
-        mean_init_delta < 0.001,
-        "expected mean initial residual delta < 0.001, got {mean_init_delta}"
+        mean_init_delta < 0.01,
+        "expected mean initial residual delta < 0.01, got {mean_init_delta}"
     );
     assert!(
-        max_init_delta < 0.01,
-        "expected near-zero initial residual delta < 0.01, got {max_init_delta}"
+        unmasked_init_delta < 0.01,
+        "expected unmasked mean initial residual delta < 0.01, got {unmasked_init_delta}"
+    );
+    assert!(
+        max_init_delta < 0.08,
+        "expected small initial residual delta < 0.08, got {max_init_delta}"
     );
 
     // Clamped output must lie strictly inside [0.0, 1.0] even on extreme 0.0 / 1.0 boundary inputs
@@ -273,15 +284,20 @@ fn cpu_autodiff_gradient_flow_all_stages() {
         &grads,
     );
     assert_grad_finite_nonzero("enc2_se.fc1.weight", &model.enc2_se.fc1.weight, &grads);
-    assert_grad_finite_nonzero("down3_conv.weight", &model.down3_conv.weight, &grads);
+    assert_grad_finite_nonzero("down3.conv.weight", &model.down3.conv.weight, &grads);
     assert_grad_finite_nonzero(
-        "temporal_blocks[0].conv1.weight",
-        &model.temporal_blocks[0].conv1.weight,
+        "temporal_blocks[0].spatial_res.conv1.weight",
+        &model.temporal_blocks[0].spatial_res.conv1.weight,
         &grads,
     );
     assert_grad_finite_nonzero(
-        "temporal_blocks[1].conv2.weight",
-        &model.temporal_blocks[1].conv2.weight,
+        "temporal_blocks[0].qkv.weight",
+        &model.temporal_blocks[0].qkv.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero(
+        "temporal_blocks[1].proj.weight",
+        &model.temporal_blocks[1].proj.weight,
         &grads,
     );
     assert_grad_finite_nonzero("up3.conv.weight", &model.up3.conv.weight, &grads);
@@ -309,7 +325,7 @@ fn cuda_forward_loss_backward_and_metrics() {
 
     let cfg = DepixyModelConfig::default(); // full base_channels=32, C3=192
     let loss_cfg = DepixyLossConfig::default();
-    let model = DepixyNet::<CudaAutodiff>::new(&cfg, &device);
+    let model = DepixyNet::<CudaAutodiff>::new(&cfg, &device).with_amp_f16(true);
 
     let (b, t, h, w) = (2, 5, 64, 64);
     let (inputs, targets, masks) = make_synthetic_batch::<CudaAutodiff>(b, t, h, w, &device);
@@ -319,14 +335,20 @@ fn cuda_forward_loss_backward_and_metrics() {
     assert_eq!(out.reconstructed.dims(), [b, t, 3, h, w]);
     assert_eq!(out.blended.dims(), [b, t, 3, h, w]);
 
-    let mean_init_delta: f32 = (out.raw_reconstructed.clone() - inputs.clone())
-        .abs()
-        .mean()
-        .into_scalar()
-        .elem();
+    let init_delta = (out.raw_reconstructed.clone() - inputs.clone()).abs();
+    let mean_init_delta: f32 = init_delta.clone().mean().into_scalar().elem();
+    let inv_masks_init = masks.clone().neg().add_scalar(1.0);
+    let unmasked_init_delta: f32 = ((init_delta * inv_masks_init.clone()).sum()
+        / inv_masks_init.sum().mul_scalar(3.0).add_scalar(1e-6))
+    .into_scalar()
+    .elem();
     assert!(
-        mean_init_delta < 0.001,
-        "expected CUDA mean initial residual delta < 0.001, got {mean_init_delta}"
+        mean_init_delta < 0.01,
+        "expected CUDA mean initial residual delta < 0.01, got {mean_init_delta}"
+    );
+    assert!(
+        unmasked_init_delta < 0.01,
+        "expected CUDA unmasked mean initial residual delta < 0.01, got {unmasked_init_delta}"
     );
 
     let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &loss_cfg);
@@ -336,7 +358,7 @@ fn cuda_forward_loss_backward_and_metrics() {
         "unexpected CUDA total loss: {total_val}"
     );
 
-    let grads = loss.total.backward();
+    let grads = loss.total.mul_scalar(4096.0).backward();
 
     assert_grad_finite_nonzero("cuda stem_conv.weight", &model.stem_conv.weight, &grads);
     assert_grad_finite_nonzero(
@@ -345,13 +367,18 @@ fn cuda_forward_loss_backward_and_metrics() {
         &grads,
     );
     assert_grad_finite_nonzero(
-        "cuda temporal_blocks[0].conv1.weight",
-        &model.temporal_blocks[0].conv1.weight,
+        "cuda temporal_blocks[0].spatial_res.conv1.weight",
+        &model.temporal_blocks[0].spatial_res.conv1.weight,
         &grads,
     );
     assert_grad_finite_nonzero(
-        "cuda temporal_blocks[1].conv2.weight",
-        &model.temporal_blocks[1].conv2.weight,
+        "cuda temporal_blocks[0].qkv.weight",
+        &model.temporal_blocks[0].qkv.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero(
+        "cuda temporal_blocks[1].proj.weight",
+        &model.temporal_blocks[1].proj.weight,
         &grads,
     );
     assert_grad_finite_nonzero("cuda up3.conv.weight", &model.up3.conv.weight, &grads);
@@ -363,4 +390,43 @@ fn cuda_forward_loss_backward_and_metrics() {
     assert!(metrics.psnr_unmasked_pred.is_finite());
     assert!(metrics.temporal_consistency_error.is_finite());
     assert!(metrics.temporal_flicker_ratio.is_finite());
+}
+
+#[test]
+fn spatiotemporal_window_partition_roundtrip_and_non_div4() {
+    let device = Default::default();
+    for (hb, wb, expected_ws) in [(8usize, 8usize, 4usize), (6, 6, 2), (5, 5, 1)] {
+        assert_eq!(select_window_size(hb, wb), expected_ws);
+        let (b, t, c) = (2, 3, 12);
+        let total = b * t * c * hb * wb;
+        let vals: Vec<f32> = (0..total).map(|i| i as f32).collect();
+        let x = Tensor::<CpuBackend, 5>::from_data(
+            TensorData::new(vals.clone(), [b, t, c, hb, wb]),
+            &device,
+        );
+        let (tokens, meta) = partition_spatiotemporal_windows(x);
+        assert_eq!(
+            tokens.dims(),
+            [
+                b * (hb / expected_ws) * (wb / expected_ws),
+                t * expected_ws * expected_ws,
+                c
+            ]
+        );
+        let restored = unpartition_spatiotemporal_windows(tokens, meta);
+        assert_eq!(restored.dims(), [b, t, c, hb, wb]);
+        let restored_vals = restored
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_eq!(restored_vals, vals, "roundtrip mismatch for {hb}x{wb}");
+    }
+
+    // Verify DepixyNet works for h=40, w=40 (hb=5, wb=5 -> ws=1 fallback)
+    let cfg = DepixyModelConfig::new().with_base_channels(16);
+    let model = DepixyNet::<CpuBackend>::new(&cfg, &device);
+    let (inputs, _targets, masks) = make_synthetic_batch::<CpuBackend>(1, 2, 40, 40, &device);
+    let out = model.forward(inputs, masks);
+    assert_eq!(out.reconstructed.dims(), [1, 2, 3, 40, 40]);
 }

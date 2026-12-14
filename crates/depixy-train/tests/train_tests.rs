@@ -115,6 +115,8 @@ fn cpu_bounded_training_checkpoint_resume_temporal_and_tensorboard() {
     let model_cfg = DepixyModelConfig::new().with_base_channels(16);
     let base_cfg = TrainConfig {
         data_dir: None,
+        cache_dir: None,
+        amp_f16: false,
         checkpoint_dir: ckpt_dir.clone(),
         tb_dir: tb_dir.clone(),
         resume: None,
@@ -210,6 +212,8 @@ fn cpu_bounded_training_checkpoint_resume_temporal_and_tensorboard() {
     // Verify validate flow & temporal consistency check on restored model
     let val_cfg = ValidateConfig {
         data_dir: None,
+        cache_dir: None,
+        amp_f16: false,
         checkpoint_dir: ckpt_dir.clone(),
         checkpoint: "latest".to_string(),
         tb_dir: Some(root.join("tb_val")),
@@ -267,6 +271,8 @@ fn cuda_training_checkpoint_resume_temporal_and_metrics() {
     let model_cfg = DepixyModelConfig::new().with_base_channels(16);
     let cfg1 = TrainConfig {
         data_dir: None,
+        cache_dir: None,
+        amp_f16: true,
         checkpoint_dir: ckpt_dir.clone(),
         tb_dir: tb_dir.clone(),
         resume: None,

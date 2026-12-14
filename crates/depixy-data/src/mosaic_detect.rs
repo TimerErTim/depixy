@@ -494,32 +494,22 @@ pub fn is_clip_clean(frames: &[RgbFrame], cfg: &MosaicFilterConfig) -> (bool, Mo
         );
     }
 
-    let mut worst_rejected: Option<MosaicAnalysis> = None;
     let mut max_score_clean: Option<MosaicAnalysis> = None;
+    let center = frames.len() / 2;
+    let frame_order = std::iter::once(center).chain((0..frames.len()).filter(|&i| i != center));
 
-    for frame in frames {
-        let mut analysis = analyze_frame_pixelation_with_config(frame, cfg);
+    for idx in frame_order {
+        let mut analysis = analyze_frame_pixelation_with_config(&frames[idx], cfg);
         analysis.inter_frame_mad = inter_mad;
         if analysis.is_already_pixelated {
-            let replace = worst_rejected.as_ref().is_none_or(|prev| {
-                analysis.blockiness_score.max(analysis.plateau_fraction)
-                    > prev.blockiness_score.max(prev.plateau_fraction)
-            });
-            if replace {
-                worst_rejected = Some(analysis);
-            }
-        } else {
-            let replace = max_score_clean
-                .as_ref()
-                .is_none_or(|prev| analysis.blockiness_score > prev.blockiness_score);
-            if replace {
-                max_score_clean = Some(analysis);
-            }
+            return (false, analysis);
         }
-    }
-
-    if let Some(rejected) = worst_rejected {
-        return (false, rejected);
+        let replace = max_score_clean
+            .as_ref()
+            .is_none_or(|prev| analysis.blockiness_score > prev.blockiness_score);
+        if replace {
+            max_score_clean = Some(analysis);
+        }
     }
 
     (

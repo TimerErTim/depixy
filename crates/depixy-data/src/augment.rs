@@ -173,6 +173,17 @@ fn apply_color_jitter(buf: &mut [u8], params: ClipAugParams) {
         return;
     }
 
+    let use_gamma = (params.gamma - 1.0).abs() >= 1e-6;
+    let gamma_lut: Option<[f32; 1024]> = if use_gamma {
+        let mut lut = [0.0f32; 1024];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = ((i as f32) / 1023.0).powf(params.gamma);
+        }
+        Some(lut)
+    } else {
+        None
+    };
+
     for px in buf.as_chunks_mut::<3>().0 {
         let mut r = f32::from(px[0]) / 255.0;
         let mut g = f32::from(px[1]) / 255.0;
@@ -191,14 +202,14 @@ fn apply_color_jitter(buf: &mut [u8], params: ClipAugParams) {
             b = luma + (b - luma) * params.saturation;
         }
 
-        // Gamma
+        // Gamma via 1024-entry LUT
         r = r.clamp(0.0, 1.0);
         g = g.clamp(0.0, 1.0);
         b = b.clamp(0.0, 1.0);
-        if (params.gamma - 1.0).abs() >= 1e-6 {
-            r = r.powf(params.gamma);
-            g = g.powf(params.gamma);
-            b = b.powf(params.gamma);
+        if let Some(lut) = &gamma_lut {
+            r = lut[((r * 1023.0 + 0.5) as usize).min(1023)];
+            g = lut[((g * 1023.0 + 0.5) as usize).min(1023)];
+            b = lut[((b * 1023.0 + 0.5) as usize).min(1023)];
         }
 
         px[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -300,7 +311,7 @@ pub fn augment_clip(
                     &cropped,
                     cfg.target_width,
                     cfg.target_height,
-                    FilterType::Lanczos3,
+                    FilterType::Triangle,
                 )
             };
 

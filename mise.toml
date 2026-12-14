@@ -15,19 +15,24 @@ PKGS_DIR="$CUDA_ENV/pkgs"
 INCLUDE_DIR="$CUDA_ENV/cuda_home/include"
 NVRTC_LIB_DIR="$CUDA_ENV/nvrtc_lib"
 
-if [[ -f "$INCLUDE_DIR/cuda_fp16.h" && -f "$INCLUDE_DIR/cuda_bf16.h" && -d "$INCLUDE_DIR/cccl/cuda" && -e "$NVRTC_LIB_DIR/libnvrtc.so" ]]; then
+if [[ -f "$INCLUDE_DIR/cuda_fp16.h" && -f "$INCLUDE_DIR/cuda_bf16.h" && -f "$INCLUDE_DIR/crt/mma.h" && -d "$INCLUDE_DIR/cccl/cuda" && -e "$NVRTC_LIB_DIR/libnvrtc.so" ]]; then
   exit 0
 fi
 
 mkdir -p "$PKGS_DIR" "$INCLUDE_DIR" "$NVRTC_LIB_DIR"
-uv pip install --target "$PKGS_DIR" \
+uv pip install --upgrade --target "$PKGS_DIR" \
   nvidia-cuda-nvrtc-cu12 \
   nvidia-cuda-runtime-cu12 \
-  nvidia-cuda-cccl-cu12
+  nvidia-cuda-cccl-cu12 \
+  nvidia-cuda-nvcc-cu12
 
-for src in "$PKGS_DIR/nvidia/cuda_runtime/include/"* "$PKGS_DIR/nvidia/cuda_nvrtc/include/"*; do
+for src in "$PKGS_DIR/nvidia/cuda_runtime/include/"* "$PKGS_DIR/nvidia/cuda_nvrtc/include/"* "$PKGS_DIR/nvidia/cuda_nvcc/include/"*; do
+  [[ -e "$src" ]] || continue
   base="$(basename "$src")"
   [[ "$base" == "__init__.py" || "$base" == "__pycache__" ]] && continue
+  if [[ -d "$src" ]]; then
+    rm -rf "$INCLUDE_DIR/$base"
+  fi
   ln -sfn "$src" "$INCLUDE_DIR/$base"
 done
 
@@ -61,6 +66,11 @@ depends = ["setup:cuda"]
 dir = "{{ config_root }}"
 run = "cargo test -p depixy-model -p depixy-train --features cuda -- --test-threads=1"
 
+[tasks."data:cache"]
+description = "Pre-extract clean native-filtered .dpxc clips to local disk for fast training"
+dir = "{{ config_root }}"
+run = 'cargo run --release -p depixy-train -- prepare-cache "$@"'
+
 [tasks."train"]
 description = "Run CUDA depixelizer training (forwards extra CLI args)"
 depends = ["setup:cuda"]
@@ -71,7 +81,7 @@ run = 'cargo run --release -p depixy-train --features cuda -- train "$@"'
 description = "Run bounded CUDA training smoke validation"
 depends = ["setup:cuda"]
 dir = "{{ config_root }}"
-run = "cargo run --release -p depixy-train --features cuda -- train --max-steps 100 --warmup-steps 8 --lr 8e-4 --image-size 192 --val-every 25 --checkpoint-every 50 --tb-image-every 25"
+run = "cargo run --release -p depixy-train --features cuda -- train --max-steps 120 --warmup-steps 8 --lr 3e-4 --lr-cycle-steps 600 --image-size 192 --val-every 30 --checkpoint-every 40 --tb-image-every 30"
 
 [tasks."run:tensorboard"]
 description = "Run TensorBoard to visualize training metrics and depixelation samples"

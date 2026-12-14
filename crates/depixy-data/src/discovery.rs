@@ -13,16 +13,16 @@ const SUPPORTED_EXTENSIONS: [&str; 4] = ["mp4", "mkv", "webm", "avi"];
 /// 1. Explicit path (`--data-dir`)
 /// 2. `DEPIXY_DATA_DIR` environment variable
 /// 3. `/mnt/chaotix-nas/tim.pe/resources/videos/anime/h-version`
-/// 4. `/mnt/chaotix-nas/tim.pe/resources/assets/videos/misc/homework/Hentai`
-/// 5. `/mnt/f/Videos/Anime/HVersion`
+/// 4. `/mnt/f/Videos/Anime/HVersion`
+/// 5. `/mnt/chaotix-nas/tim.pe/resources/assets/videos/misc/homework/Hentai`
 pub fn resolve_dataset_dir(explicit: Option<&Path>) -> Result<PathBuf, DataError> {
     let env_dir = std::env::var_os("DEPIXY_DATA_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let defaults = [
         Path::new(CANONICAL_DATASET_DIR),
-        Path::new(FALLBACK_NAS_DIR),
         Path::new(FALLBACK_LOCAL_DIR),
+        Path::new(FALLBACK_NAS_DIR),
     ];
     resolve_dataset_dir_with_candidates(explicit, env_dir.as_deref(), &defaults)
 }

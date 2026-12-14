@@ -4,8 +4,9 @@ use anyhow::{Context, Result, bail};
 use burn::tensor::ElementConversion;
 use burn::tensor::backend::Backend;
 use depixy_data::{
-    ClipBatchData, ClipBatchLoader, DataLoaderConfig, VideoIndex, build_fixed_synthetic_val_batch,
-    build_fixed_val_batch, resolve_dataset_dir,
+    ClipBatchData, ClipBatchLoader, ClipCacheIndex, DataLoaderConfig, VideoIndex,
+    build_fixed_cached_val_batch, build_fixed_synthetic_val_batch, build_fixed_val_batch,
+    resolve_dataset_dir,
 };
 use depixy_model::{
     DepixyLossConfig, DepixyMetrics, DepixyNet, compute_depixy_loss, compute_depixy_metrics,
@@ -20,6 +21,8 @@ use crate::trainer::{
 #[derive(Debug, Clone)]
 pub struct ValidateConfig {
     pub data_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub amp_f16: bool,
     pub checkpoint_dir: PathBuf,
     pub checkpoint: String,
     pub tb_dir: Option<PathBuf>,
@@ -37,6 +40,8 @@ impl Default for ValidateConfig {
     fn default() -> Self {
         Self {
             data_dir: None,
+            cache_dir: None,
+            amp_f16: false,
             checkpoint_dir: PathBuf::from("out/checkpoints/default"),
             checkpoint: "latest".to_string(),
             tb_dir: None,
@@ -128,7 +133,8 @@ pub fn run_validation<B: Backend>(
     }
 
     let target = ResumeTarget::parse(&cfg.checkpoint)?;
-    let (model, meta) = load_model_for_validation::<B>(&cfg.checkpoint_dir, target, device)?;
+    let (loaded_model, meta) = load_model_for_validation::<B>(&cfg.checkpoint_dir, target, device)?;
+    let model = loaded_model.with_amp_f16(cfg.amp_f16);
 
     let mut loader_cfg = DataLoaderConfig {
         batch_size: cfg.batch_size,
@@ -148,6 +154,20 @@ pub fn run_validation<B: Backend>(
         batches.push(build_fixed_synthetic_val_batch(&loader_cfg, cfg.seed)?);
         if cfg.num_batches > 1 {
             let loader = ClipBatchLoader::new_synthetic(loader_cfg)?;
+            for _ in 1..cfg.num_batches {
+                batches.push(loader.next_batch()?);
+            }
+        }
+    } else if let Some(cache_dir) = &cfg.cache_dir {
+        let cache_idx = ClipCacheIndex::scan(cache_dir)?;
+        let pool = if !cache_idx.val_clips.is_empty() {
+            cache_idx.val_clips
+        } else {
+            cache_idx.train_clips
+        };
+        batches.push(build_fixed_cached_val_batch(&pool, &loader_cfg, cfg.seed)?);
+        if cfg.num_batches > 1 {
+            let loader = ClipBatchLoader::new_cached(pool, loader_cfg)?;
             for _ in 1..cfg.num_batches {
                 batches.push(loader.next_batch()?);
             }

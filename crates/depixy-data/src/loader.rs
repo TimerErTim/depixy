@@ -1,5 +1,6 @@
 use crate::DataError;
 use crate::augment::{AugmentConfig, augment_clip};
+use crate::cache::read_cached_clip;
 use crate::degrade::{DegradeConfig, DegradedClip, degrade_clip};
 use crate::discovery::VideoIndex;
 use crate::mosaic_detect::{MosaicFilterConfig, is_clip_clean};
@@ -369,6 +370,59 @@ impl ClipBatchLoader {
         Ok(Self { rx, stop, workers })
     }
 
+    /// Start multi-threaded prefetching loader over pre-extracted clean `.dpxc` clips on local disk.
+    pub fn new_cached(clip_files: Vec<PathBuf>, cfg: DataLoaderConfig) -> Result<Self, DataError> {
+        if clip_files.is_empty() {
+            return Err(DataError::InvalidConfig(
+                "ClipBatchLoader::new_cached requires at least one .dpxc clip".to_string(),
+            ));
+        }
+        if cfg.batch_size == 0 || cfg.seq_len == 0 || cfg.height == 0 || cfg.width == 0 {
+            return Err(DataError::InvalidConfig(
+                "batch_size, seq_len, height, and width must all be > 0".to_string(),
+            ));
+        }
+
+        let num_workers = cfg.num_workers.max(1);
+        let cap = cfg.prefetch_capacity.max(1);
+        let (tx, rx) = bounded::<Result<ClipBatchData, DataError>>(cap);
+        let stop = Arc::new(AtomicBool::new(false));
+        let clip_files = Arc::new(clip_files);
+
+        let mut workers = Vec::with_capacity(num_workers);
+        for worker_id in 0..num_workers {
+            let tx_w = tx.clone();
+            let stop_w = Arc::clone(&stop);
+            let files_w = Arc::clone(&clip_files);
+            let mut cfg_w = cfg.clone();
+            cfg_w.augment.target_width = cfg_w.width as u32;
+            cfg_w.augment.target_height = cfg_w.height as u32;
+
+            let handle = thread::Builder::new()
+                .name(format!("depixy-cache-loader-{worker_id}"))
+                .spawn(move || {
+                    let mut rng = StdRng::seed_from_u64(
+                        cfg_w
+                            .seed
+                            .wrapping_add((worker_id as u64).wrapping_mul(0x9e3779b97f4a7c15)),
+                    );
+                    while !stop_w.load(Ordering::Relaxed) {
+                        let res = build_cached_batch(&files_w, &cfg_w, &mut rng, &stop_w);
+                        if stop_w.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if tx_w.send(res).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(DataError::Io)?;
+            workers.push(handle);
+        }
+
+        Ok(Self { rx, stop, workers })
+    }
+
     /// Start multi-threaded prefetching loader strictly using `SyntheticClipSource` for unit/CI tests.
     pub fn new_synthetic(cfg: DataLoaderConfig) -> Result<Self, DataError> {
         if cfg.batch_size == 0 || cfg.seq_len == 0 || cfg.height == 0 || cfg.width == 0 {
@@ -500,6 +554,88 @@ fn build_synthetic_batch(
         let degraded = degrade_clip(&aug, &cfg.degrade, rng)?;
         clips.push(degraded);
     }
+    ClipBatchData::from_degraded_clips(&clips)
+}
+
+fn sample_cached_clip(
+    clip_files: &[PathBuf],
+    cfg: &DataLoaderConfig,
+    rng: &mut (impl Rng + ?Sized),
+    stop: &AtomicBool,
+) -> Result<Vec<RgbFrame>, DataError> {
+    let max_attempts = cfg.max_attempts_per_item.max(1);
+    for _ in 0..max_attempts {
+        if stop.load(Ordering::Relaxed) {
+            return Err(DataError::ChannelClosed);
+        }
+        let idx = rng.random_range(0..clip_files.len());
+        let Ok(frames) = read_cached_clip(&clip_files[idx]) else {
+            continue;
+        };
+        if frames.len() == cfg.seq_len {
+            return Ok(frames);
+        }
+        if frames.len() > cfg.seq_len {
+            let start = rng.random_range(0..=frames.len() - cfg.seq_len);
+            return Ok(frames[start..start + cfg.seq_len].to_vec());
+        }
+    }
+    Err(DataError::NoCleanClipFound {
+        attempts: max_attempts,
+    })
+}
+
+fn build_cached_batch(
+    clip_files: &[PathBuf],
+    cfg: &DataLoaderConfig,
+    rng: &mut (impl Rng + ?Sized),
+    stop: &AtomicBool,
+) -> Result<ClipBatchData, DataError> {
+    let mut clips = Vec::with_capacity(cfg.batch_size);
+    for _ in 0..cfg.batch_size {
+        let cached = sample_cached_clip(clip_files, cfg, rng, stop)?;
+        let aug = augment_clip(&cached, &cfg.augment, rng)?;
+        let degraded = degrade_clip(&aug, &cfg.degrade, rng)?;
+        clips.push(degraded);
+    }
+    ClipBatchData::from_degraded_clips(&clips)
+}
+
+/// Deterministic validation batch built from pre-extracted `.dpxc` clips.
+pub fn build_fixed_cached_val_batch(
+    clip_files: &[PathBuf],
+    cfg: &DataLoaderConfig,
+    seed: u64,
+) -> Result<ClipBatchData, DataError> {
+    if clip_files.is_empty() {
+        return Err(DataError::InvalidConfig(
+            "no .dpxc clips available for cached validation batch".to_string(),
+        ));
+    }
+
+    let mut rng = StdRng::seed_from_u64(seed);
+    let det_aug = AugmentConfig::val_deterministic(cfg.width as u32, cfg.height as u32);
+    let mut clips = Vec::with_capacity(cfg.batch_size);
+
+    for item_idx in 0..cfg.batch_size {
+        let mut chosen = None;
+        for attempt in 0..clip_files.len() {
+            let path = &clip_files[(item_idx + attempt) % clip_files.len()];
+            if let Ok(frames) = read_cached_clip(path)
+                && frames.len() >= cfg.seq_len
+            {
+                chosen = Some(frames[..cfg.seq_len].to_vec());
+                break;
+            }
+        }
+        let native = chosen.ok_or(DataError::NoCleanClipFound {
+            attempts: clip_files.len(),
+        })?;
+        let aug = augment_clip(&native, &det_aug, &mut rng)?;
+        let degraded = degrade_clip(&aug, &cfg.degrade, &mut rng)?;
+        clips.push(degraded);
+    }
+
     ClipBatchData::from_degraded_clips(&clips)
 }
 

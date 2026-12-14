@@ -1,13 +1,61 @@
-use burn::module::Module;
-use burn::nn::conv::{Conv2d, Conv2dConfig, Conv3d, Conv3dConfig};
+use burn::module::{Initializer, Module, ModuleMapper, Param};
+use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::nn::interpolate::{Interpolate2d, Interpolate2dConfig, InterpolateMode};
 use burn::nn::{
-    GroupNorm, GroupNormConfig, LeakyRelu, LeakyReluConfig, Linear, LinearConfig, PaddingConfig2d,
-    PaddingConfig3d,
+    GroupNorm, GroupNormConfig, LayerNorm, LayerNormConfig, LeakyRelu, LeakyReluConfig, Linear,
+    LinearConfig, PaddingConfig2d,
 };
-use burn::tensor::Tensor;
-use burn::tensor::activation::sigmoid;
+use burn::tensor::activation::{sigmoid, softmax};
 use burn::tensor::backend::Backend;
+use burn::tensor::{FloatDType, Tensor};
+
+struct AmpF16Mapper;
+
+impl<B: Backend> ModuleMapper<B> for AmpF16Mapper {
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        param.map(|t| t.cast(FloatDType::F16))
+    }
+}
+
+/// Run `Conv2d` in `F16` when `amp_f16` is enabled, keeping `F32` inputs/outputs/master weights.
+pub fn conv2d_amp<B: Backend>(
+    layer: &Conv2d<B>,
+    input: Tensor<B, 4>,
+    amp_f16: bool,
+) -> Tensor<B, 4> {
+    if !amp_f16 {
+        return layer.forward(input);
+    }
+    // Materialize lazy Params before cloning so `layer_f16` references the exact tracked Tensors.
+    let _ = layer.weight.val();
+    if let Some(bias) = &layer.bias {
+        let _ = bias.val();
+    }
+    let layer_f16 = layer.clone().map(&mut AmpF16Mapper);
+    layer_f16
+        .forward(input.cast(FloatDType::F16))
+        .cast(FloatDType::F32)
+}
+
+/// Run `Linear` in `F16` when `amp_f16` is enabled, keeping `F32` inputs/outputs/master weights.
+pub fn linear_amp<B: Backend, const D: usize>(
+    layer: &Linear<B>,
+    input: Tensor<B, D>,
+    amp_f16: bool,
+) -> Tensor<B, D> {
+    if !amp_f16 {
+        return layer.forward(input);
+    }
+    // Materialize lazy Params before cloning so `layer_f16` references the exact tracked Tensors.
+    let _ = layer.weight.val();
+    if let Some(bias) = &layer.bias {
+        let _ = bias.val();
+    }
+    let layer_f16 = layer.clone().map(&mut AmpF16Mapper);
+    layer_f16
+        .forward(input.cast(FloatDType::F16))
+        .cast(FloatDType::F32)
+}
 
 /// Computes the largest divisor of `channels` not exceeding `requested_groups`.
 pub fn effective_num_groups(channels: usize, requested_groups: usize) -> usize {
@@ -65,12 +113,16 @@ impl<B: Backend> ResBlock2d<B> {
     }
 
     pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
+        self.forward_amp(x, false)
+    }
+
+    pub fn forward_amp(&self, x: Tensor<B, 4>, amp_f16: bool) -> Tensor<B, 4> {
         let h = self.norm1.forward(x.clone());
         let h = self.act1.forward(h);
-        let h = self.conv1.forward(h);
+        let h = conv2d_amp(&self.conv1, h, amp_f16);
         let h = self.norm2.forward(h);
         let h = self.act2.forward(h);
-        let h = self.conv2.forward(h);
+        let h = conv2d_amp(&self.conv2, h, amp_f16);
         x + h
     }
 }
@@ -100,6 +152,10 @@ impl<B: Backend> ChannelSE<B> {
     }
 
     pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
+        self.forward_amp(x, false)
+    }
+
+    pub fn forward_amp(&self, x: Tensor<B, 4>, _amp_f16: bool) -> Tensor<B, 4> {
         let [n, c, _, _] = x.dims();
         let pooled = x.clone().mean_dims(&[2, 3]).reshape([n, c]);
         let h = self.act.forward(self.fc1.forward(pooled));
@@ -108,33 +164,198 @@ impl<B: Backend> ChannelSE<B> {
     }
 }
 
-/// 3D spatio-temporal residual fusion block over `[B, C, T, H, W]`.
+/// Lossless 2x spatial downsampling via Space-to-Depth (pixel unshuffle) followed by `Conv2d(1x1)`.
+///
+/// Avoids `Conv2d` with `stride = [2, 2]`, which triggers `conv_transpose2d` fallback during
+/// `dgrad` in Burn 0.21 CubeCL.
 #[derive(Module, Debug)]
-pub struct TemporalConv3dFuse<B: Backend> {
-    pub conv1: Conv3d<B>,
-    pub act: LeakyRelu,
-    pub conv2: Conv3d<B>,
+pub struct SpaceToDepthDownsample<B: Backend> {
+    pub conv: Conv2d<B>,
 }
 
-impl<B: Backend> TemporalConv3dFuse<B> {
-    pub fn new(channels: usize, leaky_relu_slope: f64, device: &B::Device) -> Self {
-        let conv1 = Conv3dConfig::new([channels, channels], [3, 3, 3])
-            .with_padding(PaddingConfig3d::Same)
+impl<B: Backend> SpaceToDepthDownsample<B> {
+    pub fn new(in_channels: usize, out_channels: usize, device: &B::Device) -> Self {
+        let conv = Conv2dConfig::new([in_channels * 4, out_channels], [1, 1])
+            .with_padding(PaddingConfig2d::Valid)
             .init(device);
-        let act = LeakyReluConfig::new()
-            .with_negative_slope(leaky_relu_slope)
-            .init();
-        let conv2 = Conv3dConfig::new([channels, channels], [3, 3, 3])
-            .with_padding(PaddingConfig3d::Same)
+        Self { conv }
+    }
+
+    pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
+        self.forward_amp(x, false)
+    }
+
+    pub fn forward_amp(&self, x: Tensor<B, 4>, amp_f16: bool) -> Tensor<B, 4> {
+        let [n, c, h, w] = x.dims();
+        debug_assert_eq!(h % 2, 0, "height {h} must be divisible by 2");
+        debug_assert_eq!(w % 2, 0, "width {w} must be divisible by 2");
+        let hh = h / 2;
+        let ww = w / 2;
+        let unshuffled = x
+            .reshape([n * c, hh, 2, ww, 2])
+            .permute([0, 2, 4, 1, 3])
+            .reshape([n, c * 4, hh, ww]);
+        conv2d_amp(&self.conv, unshuffled, amp_f16)
+    }
+}
+
+/// Choose largest spatial window side in `{4, 2, 1}` dividing both `hb` and `wb`.
+pub fn select_window_size(hb: usize, wb: usize) -> usize {
+    if hb >= 4 && wb >= 4 && hb.is_multiple_of(4) && wb.is_multiple_of(4) {
+        4
+    } else if hb >= 2 && wb >= 2 && hb.is_multiple_of(2) && wb.is_multiple_of(2) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Partition `[B, T, C, H, W]` into `[B * n_h * n_w, T * ws * ws, C]` spatio-temporal windows
+/// using only rank <= 5 tensor operations.
+pub fn partition_spatiotemporal_windows<B: Backend>(x: Tensor<B, 5>) -> (Tensor<B, 3>, [usize; 6]) {
+    let [b, t, c, hb, wb] = x.dims();
+    let ws = select_window_size(hb, wb);
+    let n_h = hb / ws;
+    let n_w = wb / ws;
+    let n_win = b * n_h * n_w;
+    let s = t * ws * ws;
+
+    let tokens = x
+        .permute([0, 1, 3, 4, 2]) // [b, t, hb, wb, c]
+        .reshape([b * t * n_h, ws, n_w, ws, c])
+        .permute([0, 2, 1, 3, 4]) // [b*t*n_h, n_w, ws_h, ws_w, c]
+        .reshape([b, t, n_h * n_w, ws * ws, c])
+        .permute([0, 2, 1, 3, 4]) // [b, n_h*n_w, t, ws*ws, c]
+        .reshape([n_win, s, c]);
+
+    (tokens, [b, t, c, hb, wb, ws])
+}
+
+/// Inverse of [`partition_spatiotemporal_windows`], restoring `[B, T, C, H, W]`.
+pub fn unpartition_spatiotemporal_windows<B: Backend>(
+    tokens: Tensor<B, 3>,
+    meta: [usize; 6],
+) -> Tensor<B, 5> {
+    let [b, t, c, hb, wb, ws] = meta;
+    let n_h = hb / ws;
+    let n_w = wb / ws;
+
+    tokens
+        .reshape([b, n_h * n_w, t, ws * ws, c])
+        .permute([0, 2, 1, 3, 4]) // [b, t, n_h*n_w, ws*ws, c]
+        .reshape([b * t * n_h, n_w, ws, ws, c])
+        .permute([0, 2, 1, 3, 4]) // [b*t*n_h, ws_h, n_w, ws_w, c]
+        .reshape([b, t, hb, wb, c])
+        .permute([0, 1, 4, 2, 3]) // [b, t, c, hb, wb]
+}
+
+fn compute_num_heads(channels: usize) -> usize {
+    let preferred = (channels / 32).clamp(1, 8);
+    for h in (1..=preferred).rev() {
+        if channels.is_multiple_of(h) {
+            return h;
+        }
+    }
+    1
+}
+
+/// Spatio-temporal bottleneck block combining 2D residual spatial mixing (bridging window borders)
+/// with windowed multi-head spatio-temporal self-attention over `[B, T, C, H, W]`.
+///
+/// Replaces `Conv3d` (which executes a slow scalar loop on Burn 0.21 CUDA) with Tensor-Core-friendly
+/// `Conv2d` + batched `matmul` attention.
+#[derive(Module, Debug)]
+pub struct SpatioTemporalWindowBlock<B: Backend> {
+    pub spatial_res: ResBlock2d<B>,
+    pub attn_norm: LayerNorm<B>,
+    pub qkv: Linear<B>,
+    pub proj: Linear<B>,
+    pub num_heads: usize,
+}
+
+impl<B: Backend> SpatioTemporalWindowBlock<B> {
+    pub fn new(
+        channels: usize,
+        num_groups: usize,
+        leaky_relu_slope: f64,
+        device: &B::Device,
+    ) -> Self {
+        let spatial_res = ResBlock2d::new(channels, num_groups, leaky_relu_slope, device);
+        let attn_norm = LayerNormConfig::new(channels).init(device);
+        let qkv = LinearConfig::new(channels, channels * 3).init(device);
+        let proj = LinearConfig::new(channels, channels)
+            .with_initializer(Initializer::Normal {
+                mean: 0.0,
+                std: 0.02,
+            })
             .init(device);
-        Self { conv1, act, conv2 }
+        let num_heads = compute_num_heads(channels);
+        Self {
+            spatial_res,
+            attn_norm,
+            qkv,
+            proj,
+            num_heads,
+        }
     }
 
     pub fn forward(&self, x: Tensor<B, 5>) -> Tensor<B, 5> {
-        let h = self.conv1.forward(x.clone());
-        let h = self.act.forward(h);
-        let h = self.conv2.forward(h);
-        x + h
+        self.forward_amp(x, false)
+    }
+
+    pub fn forward_amp(&self, x: Tensor<B, 5>, amp_f16: bool) -> Tensor<B, 5> {
+        let [b, t, c, hb, wb] = x.dims();
+        let nh = self.num_heads;
+        let dh = c / nh;
+
+        // 2D spatial residual mixes features across window boundaries
+        let x_5d = self
+            .spatial_res
+            .forward_amp(x.reshape([b * t, c, hb, wb]), amp_f16)
+            .reshape([b, t, c, hb, wb]);
+
+        let (tokens, meta) = partition_spatiotemporal_windows(x_5d);
+        let [n_win, s, _] = tokens.dims();
+
+        let h = self.attn_norm.forward(tokens.clone());
+        let qkv = linear_amp(&self.qkv, h, amp_f16).reshape([n_win, s, 3, nh, dh]);
+
+        let q = qkv
+            .clone()
+            .slice_dim(2, 0..1)
+            .reshape([n_win, s, nh, dh])
+            .permute([0, 2, 1, 3]);
+        let k = qkv
+            .clone()
+            .slice_dim(2, 1..2)
+            .reshape([n_win, s, nh, dh])
+            .permute([0, 2, 1, 3]);
+        let v = qkv
+            .slice_dim(2, 2..3)
+            .reshape([n_win, s, nh, dh])
+            .permute([0, 2, 1, 3]);
+
+        let scale = 1.0_f32 / (dh as f32).sqrt();
+        let scores = if amp_f16 {
+            q.cast(FloatDType::F16)
+                .matmul(k.swap_dims(2, 3).cast(FloatDType::F16))
+                .cast(FloatDType::F32)
+                .mul_scalar(scale)
+        } else {
+            q.matmul(k.swap_dims(2, 3)).mul_scalar(scale)
+        };
+        let attn = softmax(scores, 3);
+        let ctx_raw = if amp_f16 {
+            attn.cast(FloatDType::F16)
+                .matmul(v.cast(FloatDType::F16))
+                .cast(FloatDType::F32)
+        } else {
+            attn.matmul(v)
+        };
+        let ctx = ctx_raw.permute([0, 2, 1, 3]).reshape([n_win, s, c]);
+
+        let tokens_out = tokens + linear_amp(&self.proj, ctx, amp_f16);
+        unpartition_spatiotemporal_windows(tokens_out, meta)
     }
 }
 
@@ -161,7 +382,11 @@ impl<B: Backend> NearestConvUpsample<B> {
     }
 
     pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
+        self.forward_amp(x, false)
+    }
+
+    pub fn forward_amp(&self, x: Tensor<B, 4>, amp_f16: bool) -> Tensor<B, 4> {
         let up = self.interp.forward(x);
-        self.conv.forward(up)
+        conv2d_amp(&self.conv, up, amp_f16)
     }
 }

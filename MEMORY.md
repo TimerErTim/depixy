@@ -14,7 +14,9 @@
 - **NVRTC runtime requirement**: `cubecl-cuda 0.10.0` + `cudarc 0.19.8` compile PTX kernels at runtime via NVRTC and fail unless:
   1. `CUDA_PATH` points to a directory with `include/` (`cuda_fp16.h`, `cuda_bf16.h`, `nvrtc.h`, etc.) and `include/cccl/`.
   2. `LD_LIBRARY_PATH` contains `libnvrtc.so` (symlinked to `libnvrtc.so.12`) and `libnvrtc-builtins.so.12.9`, plus `/usr/lib/wsl/lib`.
-- **Idempotent `uv` solution**: `mise run setup:cuda` installs `nvidia-cuda-nvrtc-cu12`, `nvidia-cuda-runtime-cu12`, and `nvidia-cuda-cccl-cu12` into `.cuda-env/pkgs` via `uv pip install --target`, then links `.cuda-env/cuda_home/include` (including `cccl/` -> `cuda_cccl/include`) and `.cuda-env/nvrtc_lib/libnvrtc.so`.
+- **Idempotent `uv` solution**: `mise run setup:cuda` installs `nvidia-cuda-nvrtc-cu12`, `nvidia-cuda-runtime-cu12`, `nvidia-cuda-cccl-cu12`, and `nvidia-cuda-nvcc-cu12` (`12.9.86`, providing `crt/mma.h` required by `mma.h` for WMMA Tensor Core compilation) into `.cuda-env/pkgs` via `uv pip install --target`, then links `.cuda-env/cuda_home/include` (including `cccl/` -> `cuda_cccl/include` and `cuda_nvcc/include/*`) and `.cuda-env/nvrtc_lib/libnvrtc.so`.
+- **CubeCL autotune cache scope**: CubeCL writes tuned kernel caches under `<nearest-Cargo.toml-dir>/target/autotune/0.10.0/device-0-0-cuda/`, meaning workspace binaries and per-crate integration tests use separate directories (`target/autotune`, `crates/depixy-model/target/autotune`, `crates/depixy-train/target/autotune`). Clear **all three** after changing NVRTC headers, patched CubeCL/CubeK crates, or CUDA setup; otherwise poisoned `Err` winners remain sticky.
+- **WSL2 GPU telemetry (`nvidia-smi`)**: Use `/usr/lib/wsl/lib/nvidia-smi --query-gpu=utilization.gpu,utilization.memory,memory.used,memory.total,power.draw --format=csv,noheader` (do not query `name` or `clocks.sm`, which fail on WSL2).
 
 ## 3. Burn 0.21.0 Constraints & APIs
 - **`InterpolateMode::Nearest` autodiff constraint**: In `burn-cubecl-0.21.0/src/kernel/interpolate/base.rs`, `interpolate_backward` panics for `Bilinear`, `Bicubic`, and `Lanczos3` on JIT/CUDA backends. Only `InterpolateMode::Nearest` supports backward autodiff; all decoder upsampling must use `InterpolateMode::Nearest` followed by `Conv2d`.
@@ -52,4 +54,31 @@
   - Keeping `warmup_steps` small relative to `max_steps` (`warmup_steps = 8` vs `max_steps = 100`) avoids starving post-warmup optimization.
   - However, in 100-step `192x192` real-dataset `train:smoke` (`--lr 8e-4`), `lr = 8e-4` overshoots unmasked regions early (`unmasked` drops to `33.33 dB` at step 25) before `loss_unmasked` pushes `delta` back toward zero (`val 100`: `psnr_masked_gain = -0.00 dB`, `mean|pred-inp|_masked = 0.00279`, `psnr_unmasked_pred = 36.64 dB`, `tce = 0.0250`).
   - Controlled single-batch `192x192` ablation confirms `lr = 2e-4, eps = 1e-8` avoids overshoot and reaches `+1.40 dB` masked gain (`38.77 dB` unmasked) by step 100, whereas 100 steps on 3,307 diverse real videos with cosine decay (`lr -> 1e-5` by step 100) needs either mask-gated residuals or longer step budgets (`>= 250` steps at `lr = 2e-4..3e-4`) to exceed `+0.25 dB` on validation.
+
+## 7. RTX 2080 Turing Performance Optimization & Burn 0.21 / CubeCL 0.10 Learnings
+- **Bottleneck diagnosis (`192x192, B=2, T=5, base_channels=32` on RTX 2080 `sm_75`)**:
+  - Baseline (`F32` + `Conv3d` + `stride=2 Conv2d` + live video streaming) ran at `~3,467 ms/step` (`97-100%` GPU util, `8-11%` memory util, `101-128 W`), proving execution was GPU scalar `F32` / slow-kernel compute-bound rather than NAS-streaming-bound (prefetch worker pool hid `ffmpeg` decode latency).
+  - Profiling also found `train` stalled on CPU every step when reading `loss.total.into_scalar()` before `backward()` + `optimizer.step()`, and `Conv2d(stride=[2, 2])` rejected implicit-GEMM `dgrad` (forcing `conv_transpose2d` fallback), while `Conv3d` executed a scalar loop on CUDA.
+- **Upstream Burn `0.21.0` / CubeCL `0.10.0` / CubeK `0.2.0` Turing `sm_75` Tensor Core fixes**:
+  - `Cuda<f32>` has no TF32 on Turing `sm_75`; `Cuda<flex32>` fails with `Conv2dOpIr::create` `DTypeMismatch`; pure `Cuda<f16>` overflows `GroupNorm`/reductions.
+  - **`patches/cubecl-cpp` (`[patch.crates-io]`)**: In `src/cuda/mma/ptx_wmma_compiler.rs`, `arch >= 70 && arch < 80` enabled experimental `m16n8k8` `Mma` PTX instructions that produced `loss=NaN, unmasked=5.48dB` and `CUDA_ERROR_ILLEGAL_ADDRESS` on RTX 2080. Disabling that block falls back cleanly to NVIDIA `nvcuda::wmma` (`Cmma`), enabling `20/20` F16 `Cmma` matmul winners and `simple_sync_cmma` conv forward/backward kernels.
+  - **`patches/cubek-matmul` (`[patch.crates-io]`)**: Multi-stage double-buffered matmul routines (`OrderedDoubleBufferingMatmul`, `DoubleBufferingMatmul`, `SpecializedMatmul`, double vecmat/unit) round stage counts up to an even number (`num_stage_matmuls = needed + needed % 2`), reading `2 * elements_per_stage_along_k()`. `TilingBlueprint::builder` only enabled `check_k_bounds` when `problem.k` was not divisible by `1 * stage_k`, causing out-of-bounds reads and `NaN` on odd multiples (e.g., `K = 96` in `base_channels=16` `temporal_blocks[1].spatial_res.conv2` `col2im` `dgrad` with `OrderedDoubleCmma` `stage_k=32`, or `K = 192/288/576`). Added `TilingBlueprint::ensure_even_stage_k_bounds(problem)` in all 5 double-buffered `expand_blueprint` paths.
+- **PyTorch-style AMP `F16` + Dynamic `GradScaler` (`depixy-model`, `depixy-train`)**:
+  - `AmpF16Mapper` + `conv2d_amp`/`linear_amp` cast weights and activations to `F16` while keeping `F32` master weights, `GroupNorm`, `LayerNorm`, `softmax`, losses, AdamW, and checkpoints.
+  - Boundary precision stability requires keeping `stem_conv`, `head_conv` (`std = 2e-4`), and `ChannelSE` in `F32`.
+  - **Lazy `Param` cloning gotcha**: `layer.clone().map(&mut AmpF16Mapper)` detaches/re-initializes unmaterialized lazy `Param`s unless `.weight.val()` (and `.bias.val()`) are called beforehand.
+  - Dynamic `GradScaler` (`AMP_INIT_LOSS_SCALE = 4096.0`, max `16384.0`, growth interval `200`) with single GPU scalar finite probe (`GradScaleAndCheckVisitor`) prevents gradient underflow below F16 normal (`~6.1e-5`) without per-parameter host sync.
+  - **Negative A/B finding (`residual_gate`)**: Gating `delta` with `masks * 0.95 + 0.05` attenuated unmasked `head_conv` gradients 20x and degraded masked L1 (`0.0435 -> 0.0445`) on both `F32` and `F16`; reverted to `inputs.clone() + delta` (while keeping `DepixyOutput::blended` exact on unmasked pixels).
+- **Architecture & Data Pipeline Optimizations**:
+  - Replaced `Conv2d(stride=[2, 2])` downsampling with `SpaceToDepthDownsample<B>` (`2x2` pixel unshuffle + `Conv2d(1x1)`), keeping backward pass on Tensor Core `Cmma` kernels.
+  - Replaced `Conv3d` with `SpatioTemporalWindowBlock<B>` (`ResBlock2d` + `LayerNorm` + windowed multi-head self-attention `ws` in `{4, 2, 1}` over rank <= 5 reshapes + zero-init-scale `proj`).
+  - Data pipeline (`depixy-data`): prioritized local mirror `/mnt/f/Videos/Anime/HVersion` ahead of NAS mount; added center-frame early-exit to native mosaic filter; replaced Lanczos3 with `FilterType::Triangle` + 1024-entry gamma LUT; added `.dpxc` pre-extracted clip cache (`prepare-cache` / `--cache-dir`).
+- **Verified RTX 2080 Progression (`192x192, B=2, T=5, base_channels=32`)**:
+  - Baseline (`F32`, `Conv3d`, stride-2 `Conv2d`, live video): `~3,467 ms/step`.
+  - New architecture + `--cache-dir` + `--no-amp` (`F32`): `~2,889 ms/step` (`2,883-3,171 ms`).
+  - New architecture + AMP `F16` without `crt/mma.h` (`--cache-dir`): `~1,926 ms/step` (`1,863-1,963 ms`, same as live `train:smoke` `~1,940 ms/step`).
+  - Final (`SpaceToDepth` + `SpatioTemporalWindowBlock` + AMP `F16` + `crt/mma.h` + `cubecl-cpp` + `cubek-matmul` Turing `Cmma` Tensor Cores):
+    - Cached (`--cache-dir`, 30 steps): **`656.1-744.6 ms/step`, mean `681.3 ms/step` (`5.09x` speedup)**, `0` AMP overflows.
+    - Live video (`mise run train:smoke`, 120 steps, `3,306 train / 148 val` on `/mnt/f/Videos/Anime/HVersion`): **`649.1-860.1 ms/step`, mean `719.8 ms/step` (`4.82x` speedup)**, GPU telemetry `83% util, 35% mem util, 4421/8192 MiB VRAM, 101.85 W`, `0` AMP overflows, total wall clock `129.19 s`, `val 0 -> 120`: `loss 0.0863 -> 0.0854`, `l1_pred 0.0660 -> 0.0654`, `unmasked 37.11 -> 37.27 dB`, `tce 0.0229 -> 0.0227`, `psnr_masked_gain +0.0108 dB`.
+
 

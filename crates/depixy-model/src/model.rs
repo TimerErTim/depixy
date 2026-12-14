@@ -4,7 +4,10 @@ use burn::nn::{LeakyRelu, LeakyReluConfig, PaddingConfig2d};
 use burn::tensor::Tensor;
 use burn::tensor::backend::Backend;
 
-use crate::blocks::{ChannelSE, NearestConvUpsample, ResBlock2d, TemporalConv3dFuse};
+use crate::blocks::{
+    ChannelSE, NearestConvUpsample, ResBlock2d, SpaceToDepthDownsample, SpatioTemporalWindowBlock,
+    conv2d_amp,
+};
 use crate::config::DepixyModelConfig;
 
 /// Output tensors produced by `DepixyNet::forward`.
@@ -33,20 +36,20 @@ pub struct DepixyNet<B: Backend> {
     pub enc1_se: ChannelSE<B>,
 
     // Downsample 1 + Encoder level 2 (H/2 x W/2, C1 = 2*C0)
-    pub down1_conv: Conv2d<B>,
+    pub down1: SpaceToDepthDownsample<B>,
     pub enc2_res1: ResBlock2d<B>,
     pub enc2_res2: ResBlock2d<B>,
     pub enc2_se: ChannelSE<B>,
 
     // Downsample 2 + Encoder level 3 (H/4 x W/4, C2 = 4*C0)
-    pub down2_conv: Conv2d<B>,
+    pub down2: SpaceToDepthDownsample<B>,
     pub enc3_res1: ResBlock2d<B>,
     pub enc3_res2: ResBlock2d<B>,
     pub enc3_se: ChannelSE<B>,
 
     // Downsample 3 -> Bottleneck (H/8 x W/8, C3 = 6*C0)
-    pub down3_conv: Conv2d<B>,
-    pub temporal_blocks: Vec<TemporalConv3dFuse<B>>,
+    pub down3: SpaceToDepthDownsample<B>,
+    pub temporal_blocks: Vec<SpatioTemporalWindowBlock<B>>,
 
     // Decoder level 3 -> 2 (H/4 x W/4, C2)
     pub up3: NearestConvUpsample<B>,
@@ -70,6 +73,9 @@ pub struct DepixyNet<B: Backend> {
 
     // Residual RGB head
     pub head_conv: Conv2d<B>,
+
+    /// Run Conv2d/Linear/attention matmuls in F16 while keeping F32 master weights, norms, and loss.
+    pub amp_f16: bool,
 }
 
 impl<B: Backend> DepixyNet<B> {
@@ -95,30 +101,21 @@ impl<B: Backend> DepixyNet<B> {
         let enc1_se = ChannelSE::new(c0, se_red, slope, device);
 
         // Downsample 1 + Encoder Level 2 (C1)
-        let down1_conv = Conv2dConfig::new([c0, c1], [3, 3])
-            .with_stride([2, 2])
-            .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
-            .init(device);
+        let down1 = SpaceToDepthDownsample::new(c0, c1, device);
         let enc2_res1 = ResBlock2d::new(c1, g, slope, device);
         let enc2_res2 = ResBlock2d::new(c1, g, slope, device);
         let enc2_se = ChannelSE::new(c1, se_red, slope, device);
 
         // Downsample 2 + Encoder Level 3 (C2)
-        let down2_conv = Conv2dConfig::new([c1, c2], [3, 3])
-            .with_stride([2, 2])
-            .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
-            .init(device);
+        let down2 = SpaceToDepthDownsample::new(c1, c2, device);
         let enc3_res1 = ResBlock2d::new(c2, g, slope, device);
         let enc3_res2 = ResBlock2d::new(c2, g, slope, device);
         let enc3_se = ChannelSE::new(c2, se_red, slope, device);
 
         // Downsample 3 + Spatio-Temporal Bottleneck (C3)
-        let down3_conv = Conv2dConfig::new([c2, c3], [3, 3])
-            .with_stride([2, 2])
-            .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
-            .init(device);
+        let down3 = SpaceToDepthDownsample::new(c2, c3, device);
         let temporal_blocks = (0..cfg.num_temporal_blocks.max(1))
-            .map(|_| TemporalConv3dFuse::new(c3, slope, device))
+            .map(|_| SpatioTemporalWindowBlock::new(c3, g, slope, device))
             .collect();
 
         // Decoder 3 -> 2 (C2)
@@ -147,13 +144,13 @@ impl<B: Backend> DepixyNet<B> {
         let dec1_res1 = ResBlock2d::new(c0, g, slope, device);
         let dec1_res2 = ResBlock2d::new(c0, g, slope, device);
 
-        // Near-zero output head init so initial output starts near exact identity (`inputs`)
+        // Small output head init keeps initial output near identity while keeping F32 boundary grads accurate
         let head_conv = Conv2dConfig::new([c0, 3], [3, 3])
             .with_padding(PaddingConfig2d::Same)
             .with_bias(false)
             .with_initializer(Initializer::Normal {
                 mean: 0.0,
-                std: 1e-4,
+                std: 2e-4,
             })
             .init(device);
 
@@ -164,15 +161,15 @@ impl<B: Backend> DepixyNet<B> {
             enc1_res1,
             enc1_res2,
             enc1_se,
-            down1_conv,
+            down1,
             enc2_res1,
             enc2_res2,
             enc2_se,
-            down2_conv,
+            down2,
             enc3_res1,
             enc3_res2,
             enc3_se,
-            down3_conv,
+            down3,
             temporal_blocks,
             up3,
             dec3_fuse,
@@ -189,7 +186,13 @@ impl<B: Backend> DepixyNet<B> {
             dec1_res1,
             dec1_res2,
             head_conv,
+            amp_f16: false,
         }
+    }
+
+    pub fn with_amp_f16(mut self, enabled: bool) -> Self {
+        self.amp_f16 = enabled;
+        self
     }
 
     /// Runs the spatio-temporal depixelizer forward pass.
@@ -201,64 +204,73 @@ impl<B: Backend> DepixyNet<B> {
         let [b, t, _, h, w] = inputs.dims();
         debug_assert_eq!(h % 8, 0, "height {h} must be divisible by 8");
         debug_assert_eq!(w % 8, 0, "width {w} must be divisible by 8");
+        let amp = self.amp_f16;
 
         // Concatenate inputs and masks along channel dim -> [B*T, 4, H, W]
         let x = Tensor::cat(vec![inputs.clone(), masks.clone()], 2).reshape([b * t, 4, h, w]);
 
-        // Stem
+        // Stem (kept in F32)
         let x = self.stem_act.forward(self.stem_conv.forward(x));
-        let x = self.stem_res.forward(x);
+        let x = self.stem_res.forward_amp(x, amp);
 
         // Encoder Level 1
-        let skip0 = self
-            .enc1_se
-            .forward(self.enc1_res2.forward(self.enc1_res1.forward(x)));
+        let skip0 = self.enc1_se.forward_amp(
+            self.enc1_res2
+                .forward_amp(self.enc1_res1.forward_amp(x, amp), amp),
+            amp,
+        );
 
         // Encoder Level 2
-        let e2 = self.down1_conv.forward(skip0.clone());
-        let skip1 = self
-            .enc2_se
-            .forward(self.enc2_res2.forward(self.enc2_res1.forward(e2)));
+        let e2 = self.down1.forward_amp(skip0.clone(), amp);
+        let skip1 = self.enc2_se.forward_amp(
+            self.enc2_res2
+                .forward_amp(self.enc2_res1.forward_amp(e2, amp), amp),
+            amp,
+        );
 
         // Encoder Level 3
-        let e3 = self.down2_conv.forward(skip1.clone());
-        let skip2 = self
-            .enc3_se
-            .forward(self.enc3_res2.forward(self.enc3_res1.forward(e3)));
+        let e3 = self.down2.forward_amp(skip1.clone(), amp);
+        let skip2 = self.enc3_se.forward_amp(
+            self.enc3_res2
+                .forward_amp(self.enc3_res1.forward_amp(e3, amp), amp),
+            amp,
+        );
 
-        // Downsample 3 -> Spatio-Temporal Bottleneck: [B, C3, T, H/8, W/8]
-        let bneck_2d = self.down3_conv.forward(skip2.clone());
+        // Downsample 3 -> Spatio-Temporal Bottleneck: [B, T, C3, H/8, W/8]
+        let bneck_2d = self.down3.forward_amp(skip2.clone(), amp);
         let [_, c3, hb, wb] = bneck_2d.dims();
-        let mut bneck_3d = bneck_2d
-            .reshape([b, t, c3, hb, wb])
-            .permute([0, 2, 1, 3, 4]);
+        let mut bneck_5d = bneck_2d.reshape([b, t, c3, hb, wb]);
         for block in &self.temporal_blocks {
-            bneck_3d = block.forward(bneck_3d);
+            bneck_5d = block.forward_amp(bneck_5d, amp);
         }
-        let bneck_2d = bneck_3d
-            .permute([0, 2, 1, 3, 4])
-            .reshape([b * t, c3, hb, wb]);
+        let bneck_2d = bneck_5d.reshape([b * t, c3, hb, wb]);
 
         // Decoder 3 -> 2
-        let d3 = self.up3.forward(bneck_2d);
-        let d3 = self.dec3_fuse.forward(Tensor::cat(vec![d3, skip2], 1));
-        let d3 = self
-            .dec3_se
-            .forward(self.dec3_res2.forward(self.dec3_res1.forward(d3)));
+        let d3 = self.up3.forward_amp(bneck_2d, amp);
+        let d3 = conv2d_amp(&self.dec3_fuse, Tensor::cat(vec![d3, skip2], 1), amp);
+        let d3 = self.dec3_se.forward_amp(
+            self.dec3_res2
+                .forward_amp(self.dec3_res1.forward_amp(d3, amp), amp),
+            amp,
+        );
 
         // Decoder 2 -> 1
-        let d2 = self.up2.forward(d3);
-        let d2 = self.dec2_fuse.forward(Tensor::cat(vec![d2, skip1], 1));
-        let d2 = self
-            .dec2_se
-            .forward(self.dec2_res2.forward(self.dec2_res1.forward(d2)));
+        let d2 = self.up2.forward_amp(d3, amp);
+        let d2 = conv2d_amp(&self.dec2_fuse, Tensor::cat(vec![d2, skip1], 1), amp);
+        let d2 = self.dec2_se.forward_amp(
+            self.dec2_res2
+                .forward_amp(self.dec2_res1.forward_amp(d2, amp), amp),
+            amp,
+        );
 
         // Decoder 1 -> 0
-        let d1 = self.up1.forward(d2);
-        let d1 = self.dec1_fuse.forward(Tensor::cat(vec![d1, skip0], 1));
-        let d1 = self.dec1_res2.forward(self.dec1_res1.forward(d1));
+        let d1 = self.up1.forward_amp(d2, amp);
+        let d1 = conv2d_amp(&self.dec1_fuse, Tensor::cat(vec![d1, skip0], 1), amp);
+        let d1 = self
+            .dec1_res2
+            .forward_amp(self.dec1_res1.forward_amp(d1, amp), amp);
 
-        // Residual delta head -> [B, T, 3, H, W]
+        // Residual delta head (kept in F32) -> [B, T, 3, H, W]
         let delta = self.head_conv.forward(d1).reshape([b, t, 3, h, w]);
         let raw_reconstructed = inputs.clone() + delta;
         let reconstructed = raw_reconstructed.clone().clamp(0.0, 1.0);
