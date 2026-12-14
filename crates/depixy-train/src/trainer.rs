@@ -1,0 +1,677 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use burn::grad_clipping::GradientClippingConfig;
+use burn::module::AutodiffModule;
+use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
+use burn::tensor::backend::{AutodiffBackend, Backend};
+use burn::tensor::{ElementConversion, Tensor, TensorData};
+use chrono::Utc;
+use depixy_data::{
+    ClipBatchData, ClipBatchLoader, DataLoaderConfig, VideoIndex, build_fixed_synthetic_val_batch,
+    build_fixed_val_batch, resolve_dataset_dir,
+};
+use depixy_model::{
+    DepixyLossConfig, DepixyMetrics, DepixyModelConfig, DepixyNet, compute_depixy_loss,
+    compute_depixy_metrics,
+};
+use serde::{Deserialize, Serialize};
+use tensorboard_logger::{RgbImage, TensorBoardLogger, build_depixy_comparison_grid};
+
+use crate::checkpoint::{ResumeTarget, load_checkpoint, save_checkpoint};
+
+const MAX_RECORDED_LOSS_HISTORY: usize = 10_000;
+
+/// Training configuration matching the `train` CLI contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainConfig {
+    pub data_dir: Option<PathBuf>,
+    pub checkpoint_dir: PathBuf,
+    pub tb_dir: PathBuf,
+    pub resume: Option<String>,
+    pub max_steps: Option<usize>,
+    pub batch_size: usize,
+    pub seq_len: usize,
+    pub image_size: usize,
+    pub lr: f64,
+    pub warmup_steps: usize,
+    pub lr_cycle_steps: Option<usize>,
+    pub log_every: usize,
+    pub val_every: usize,
+    pub checkpoint_every: usize,
+    pub tb_image_every: usize,
+    pub keep_last_checkpoints: usize,
+    pub seed: u64,
+    pub model_config: DepixyModelConfig,
+    pub loss_config: DepixyLossConfig,
+    /// Strictly internal toggle for unit/integration tests without real video files.
+    /// Never exposed as a CLI option and never used as a fallback on missing data.
+    #[serde(skip)]
+    pub use_synthetic_for_test: bool,
+    #[serde(skip)]
+    pub num_workers: usize,
+    #[serde(skip)]
+    pub run_id: String,
+}
+
+impl Default for TrainConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            checkpoint_dir: PathBuf::from("out/checkpoints/default"),
+            tb_dir: PathBuf::from("out/tensorboard-logs"),
+            resume: None,
+            max_steps: None,
+            batch_size: 2,
+            seq_len: 5,
+            image_size: 256,
+            lr: 3e-4,
+            warmup_steps: 50,
+            lr_cycle_steps: None,
+            log_every: 10,
+            val_every: 100,
+            checkpoint_every: 250,
+            tb_image_every: 100,
+            keep_last_checkpoints: 5,
+            seed: 42,
+            model_config: DepixyModelConfig::default(),
+            loss_config: DepixyLossConfig::default(),
+            use_synthetic_for_test: false,
+            num_workers: 4,
+            run_id: "default".to_string(),
+        }
+    }
+}
+
+/// Summary written to `validation_summary.json` after bounded training or `validate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationSummary {
+    pub checkpoint_step: Option<usize>,
+    pub num_batches: usize,
+    pub loss_total: f64,
+    pub psnr_masked_input: f32,
+    pub psnr_masked_pred: f32,
+    pub psnr_masked_gain: f32,
+    pub psnr_unmasked_pred: f32,
+    pub psnr_unmasked_vs_input: f32,
+    pub l1_masked_input: f32,
+    pub l1_masked_pred: f32,
+    pub temporal_consistency_error: f32,
+    pub temporal_flicker_ratio: f32,
+    pub timestamp_utc: String,
+}
+
+impl ValidationSummary {
+    pub fn from_metrics(
+        checkpoint_step: Option<usize>,
+        num_batches: usize,
+        loss_total: f64,
+        m: &DepixyMetrics,
+    ) -> Self {
+        Self {
+            checkpoint_step,
+            num_batches,
+            loss_total,
+            psnr_masked_input: m.psnr_masked_input,
+            psnr_masked_pred: m.psnr_masked_pred,
+            psnr_masked_gain: m.psnr_masked_gain,
+            psnr_unmasked_pred: m.psnr_unmasked_pred,
+            psnr_unmasked_vs_input: m.psnr_unmasked_vs_input,
+            l1_masked_input: m.l1_masked_input,
+            l1_masked_pred: m.l1_masked_pred,
+            temporal_consistency_error: m.temporal_consistency_error,
+            temporal_flicker_ratio: m.temporal_flicker_ratio,
+            timestamp_utc: Utc::now().to_rfc3339(),
+        }
+    }
+
+    pub fn write_to_dir(&self, dir: &std::path::Path) -> Result<PathBuf> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("validation_summary.json");
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(&path, json)?;
+        Ok(path)
+    }
+}
+
+/// Outcome returned by `run_training` on bounded completion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrainRunOutcome {
+    pub start_step: usize,
+    pub end_step: usize,
+    pub step_losses: Vec<(usize, f64)>,
+    pub final_validation: Option<ValidationSummary>,
+    pub last_checkpoint_step: Option<usize>,
+}
+
+/// Compute learning rate at 1-indexed global `step`.
+pub fn compute_lr(step: usize, cfg: &TrainConfig) -> f64 {
+    let base_lr = cfg.lr;
+    if cfg.warmup_steps > 0 && step <= cfg.warmup_steps {
+        return base_lr * (step as f64) / (cfg.warmup_steps as f64);
+    }
+
+    let lr_min = 0.05 * base_lr;
+    if let Some(cycle) = cfg.lr_cycle_steps
+        && cycle > 0
+    {
+        let pos = step.saturating_sub(cfg.warmup_steps) % cycle;
+        let progress = (pos as f64) / (cycle as f64);
+        return lr_min + 0.5 * (base_lr - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos());
+    }
+
+    if let Some(max_steps) = cfg.max_steps {
+        let decay_steps = max_steps.saturating_sub(cfg.warmup_steps).max(1);
+        let progress =
+            ((step.saturating_sub(cfg.warmup_steps)) as f64 / (decay_steps as f64)).clamp(0.0, 1.0);
+        return lr_min + 0.5 * (base_lr - lr_min) * (1.0 + (std::f64::consts::PI * progress).cos());
+    }
+
+    base_lr
+}
+
+/// Convert a host `ClipBatchData` into `(inputs, targets, masks)` device tensors.
+pub fn clip_batch_to_tensors<B: Backend>(
+    batch: &ClipBatchData,
+    device: &B::Device,
+) -> (Tensor<B, 5>, Tensor<B, 5>, Tensor<B, 5>) {
+    let b = batch.batch_size;
+    let t = batch.seq_len;
+    let h = batch.height;
+    let w = batch.width;
+
+    let inputs = Tensor::<B, 5>::from_data(
+        TensorData::new(batch.inputs.clone(), [b, t, 3, h, w]),
+        device,
+    );
+    let targets = Tensor::<B, 5>::from_data(
+        TensorData::new(batch.targets.clone(), [b, t, 3, h, w]),
+        device,
+    );
+    let masks = Tensor::<B, 5>::from_data(
+        TensorData::new(batch.masks.clone(), [b, t, 1, h, w]),
+        device,
+    );
+    (inputs, targets, masks)
+}
+
+/// Convert sample `batch_idx` of a `[B, T, 3, H, W]` tensor in `[0.0, 1.0]` to RGB8 frames.
+pub fn tensor_5d_to_rgb_frames<B: Backend>(
+    tensor: &Tensor<B, 5>,
+    batch_idx: usize,
+) -> Result<Vec<RgbImage>> {
+    let [b, t, c, h, w] = tensor.dims();
+    if batch_idx >= b {
+        bail!("batch_idx {batch_idx} out of bounds for batch size {b}");
+    }
+    if c != 3 {
+        bail!("expected 3 RGB channels, got {c}");
+    }
+
+    let slice = tensor
+        .clone()
+        .slice([batch_idx..batch_idx + 1, 0..t, 0..3, 0..h, 0..w])
+        .clamp(0.0, 1.0);
+    let data = slice
+        .into_data()
+        .to_vec::<f32>()
+        .map_err(|e| anyhow::anyhow!("failed to read RGB tensor data: {e:?}"))?;
+
+    let hw = h * w;
+    let mut frames = Vec::with_capacity(t);
+    for ti in 0..t {
+        let base = ti * 3 * hw;
+        let mut rgb = vec![0u8; hw * 3];
+        for px in 0..hw {
+            let r = (data[base + px] * 255.0).round().clamp(0.0, 255.0) as u8;
+            let g = (data[base + hw + px] * 255.0).round().clamp(0.0, 255.0) as u8;
+            let bl = (data[base + 2 * hw + px] * 255.0).round().clamp(0.0, 255.0) as u8;
+            let dst = px * 3;
+            rgb[dst] = r;
+            rgb[dst + 1] = g;
+            rgb[dst + 2] = bl;
+        }
+        frames.push(RgbImage::new(w as u32, h as u32, rgb)?);
+    }
+    Ok(frames)
+}
+
+/// Extract sample `batch_idx` of a `[B, T, 1, H, W]` mask tensor into `Vec<Vec<f32>>`.
+pub fn mask_5d_to_frames<B: Backend>(
+    masks: &Tensor<B, 5>,
+    batch_idx: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let [b, t, c, h, w] = masks.dims();
+    if batch_idx >= b {
+        bail!("batch_idx {batch_idx} out of bounds for batch size {b}");
+    }
+    if c != 1 {
+        bail!("expected 1 mask channel, got {c}");
+    }
+    let slice = masks
+        .clone()
+        .slice([batch_idx..batch_idx + 1, 0..t, 0..1, 0..h, 0..w])
+        .clamp(0.0, 1.0);
+    let data = slice
+        .into_data()
+        .to_vec::<f32>()
+        .map_err(|e| anyhow::anyhow!("failed to read mask tensor data: {e:?}"))?;
+    let hw = h * w;
+    Ok((0..t)
+        .map(|ti| data[ti * hw..(ti + 1) * hw].to_vec())
+        .collect())
+}
+
+fn validate_train_config(cfg: &TrainConfig) -> Result<()> {
+    if cfg.batch_size == 0 || cfg.seq_len == 0 || cfg.image_size == 0 {
+        bail!("batch_size, seq_len, and image_size must all be > 0");
+    }
+    if !cfg.image_size.is_multiple_of(8) {
+        bail!(
+            "image_size ({}) must be divisible by 8 for DepixyNet",
+            cfg.image_size
+        );
+    }
+    if cfg.lr <= 0.0 || !cfg.lr.is_finite() {
+        bail!("learning rate must be finite and > 0, got {}", cfg.lr);
+    }
+    Ok(())
+}
+
+/// Evaluate a non-autodiff model on a single validation batch and optionally log TensorBoard
+/// comparison images and scalar metrics.
+#[allow(clippy::too_many_arguments)]
+fn run_validation_eval<B: Backend>(
+    model: &DepixyNet<B>,
+    val_batch: &ClipBatchData,
+    loss_cfg: &DepixyLossConfig,
+    device: &B::Device,
+    step: usize,
+    log_scalars: bool,
+    log_image: bool,
+    tb_logger: &mut TensorBoardLogger,
+) -> Result<(f64, DepixyMetrics)> {
+    let (inputs, targets, masks) = clip_batch_to_tensors::<B>(val_batch, device);
+    let out = model.forward(inputs.clone(), masks.clone());
+    let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, loss_cfg);
+    let loss_total: f32 = loss.total.into_scalar().elem();
+    let metrics = compute_depixy_metrics(&out.reconstructed, &inputs, &targets, &masks);
+
+    if log_scalars {
+        tb_logger.log_scalar("val/loss_total", f64::from(loss_total), step as u64);
+        tb_logger.log_scalar(
+            "val/psnr_masked_pred",
+            f64::from(metrics.psnr_masked_pred),
+            step as u64,
+        );
+        tb_logger.log_scalar(
+            "val/psnr_masked_input",
+            f64::from(metrics.psnr_masked_input),
+            step as u64,
+        );
+        tb_logger.log_scalar(
+            "val/psnr_masked_gain",
+            f64::from(metrics.psnr_masked_gain),
+            step as u64,
+        );
+        tb_logger.log_scalar(
+            "val/psnr_unmasked_pred",
+            f64::from(metrics.psnr_unmasked_pred),
+            step as u64,
+        );
+        tb_logger.log_scalar(
+            "val/l1_masked_pred",
+            f64::from(metrics.l1_masked_pred),
+            step as u64,
+        );
+        tb_logger.log_scalar(
+            "val/l1_masked_input",
+            f64::from(metrics.l1_masked_input),
+            step as u64,
+        );
+        tb_logger.log_scalar(
+            "val/temporal_consistency_error",
+            f64::from(metrics.temporal_consistency_error),
+            step as u64,
+        );
+        tb_logger.log_scalar(
+            "val/temporal_flicker_ratio",
+            f64::from(metrics.temporal_flicker_ratio),
+            step as u64,
+        );
+    }
+
+    if log_image {
+        let in_imgs = tensor_5d_to_rgb_frames(&inputs, 0)?;
+        let tgt_imgs = tensor_5d_to_rgb_frames(&targets, 0)?;
+        let pred_imgs = tensor_5d_to_rgb_frames(&out.reconstructed, 0)?;
+        let mask_frames = mask_5d_to_frames(&masks, 0)?;
+        let grid =
+            build_depixy_comparison_grid(&in_imgs, &tgt_imgs, &pred_imgs, Some(&mask_frames));
+        tb_logger
+            .log_rgb_image("val/depixy_sample", &grid, step as u64)
+            .context("failed to log TensorBoard comparison grid")?;
+    }
+
+    tb_logger.flush_checked()?;
+    Ok((f64::from(loss_total), metrics))
+}
+
+/// Execute the custom infinite or bounded training loop on `B: AutodiffBackend`.
+pub fn run_training<B: AutodiffBackend>(
+    cfg: &TrainConfig,
+    device: &B::Device,
+) -> Result<TrainRunOutcome> {
+    validate_train_config(cfg)?;
+    B::seed(device, cfg.seed);
+
+    let optim_cfg = AdamWConfig::new()
+        .with_weight_decay(1e-4)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)));
+
+    let mut optimizer = optim_cfg.init::<B, DepixyNet<B>>();
+    let (mut model, model_cfg, start_step, mut best_val_loss, run_id) = if let Some(resume_str) =
+        &cfg.resume
+    {
+        let target = ResumeTarget::parse(resume_str)?;
+        let (loaded_model, loaded_optim, meta) =
+            load_checkpoint::<B, _>(&cfg.checkpoint_dir, target, optimizer, device)?;
+        optimizer = loaded_optim;
+        eprintln!(
+            "[depixy-train] Resumed from checkpoint step={} (run_id='{}'), continuing at step={}",
+            meta.step,
+            meta.run_id,
+            meta.step + 1
+        );
+        (
+            loaded_model,
+            meta.model_config,
+            meta.step + 1,
+            meta.best_val_loss,
+            meta.run_id,
+        )
+    } else {
+        (
+            DepixyNet::<B>::new(&cfg.model_config, device),
+            cfg.model_config.clone(),
+            1usize,
+            f64::INFINITY,
+            cfg.run_id.clone(),
+        )
+    };
+
+    let val_seed = cfg.seed ^ 0x5641_4c01;
+    let train_seed = cfg
+        .seed
+        .wrapping_add((start_step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+
+    let mut val_loader_cfg = DataLoaderConfig {
+        batch_size: cfg.batch_size,
+        seq_len: cfg.seq_len,
+        height: cfg.image_size,
+        width: cfg.image_size,
+        num_workers: cfg.num_workers.max(1),
+        prefetch_capacity: 6,
+        seed: val_seed,
+        ..DataLoaderConfig::default()
+    };
+    val_loader_cfg.augment.target_width = cfg.image_size as u32;
+    val_loader_cfg.augment.target_height = cfg.image_size as u32;
+
+    let mut train_loader_cfg = val_loader_cfg.clone();
+    train_loader_cfg.seed = train_seed;
+
+    let (val_batch, train_loader) = if cfg.use_synthetic_for_test {
+        let val_batch = build_fixed_synthetic_val_batch(&val_loader_cfg, val_seed)?;
+        let loader = ClipBatchLoader::new_synthetic(train_loader_cfg)?;
+        (val_batch, loader)
+    } else {
+        // Production path: hard error if no real dataset is found (never fall back to synthetic).
+        let dataset_dir = resolve_dataset_dir(cfg.data_dir.as_deref())
+            .context("failed to resolve real video dataset directory")?;
+        let index = VideoIndex::scan(&dataset_dir, cfg.seed)
+            .context("failed to index real video dataset")?;
+        eprintln!(
+            "[depixy-train] Dataset '{}' indexed: {} total ({} train / {} val)",
+            index.root.display(),
+            index.total_len(),
+            index.train_videos.len(),
+            index.val_videos.len()
+        );
+        let val_batch = build_fixed_val_batch(&index, &val_loader_cfg, val_seed)
+            .context("failed to build fixed validation batch from val_videos")?;
+        let loader = ClipBatchLoader::new(index.train_videos, train_loader_cfg)
+            .context("failed to start real video ClipBatchLoader")?;
+        (val_batch, loader)
+    };
+
+    fs::create_dir_all(&cfg.tb_dir)?;
+    let mut tb_logger = TensorBoardLogger::new(&cfg.tb_dir).with_context(|| {
+        format!(
+            "failed to create TensorBoardLogger in '{}'",
+            cfg.tb_dir.display()
+        )
+    })?;
+
+    let mut loss_ring: VecDeque<(usize, f64)> = VecDeque::new();
+    let mut last_checkpoint_step: Option<usize> = None;
+    let mut last_val_summary: Option<ValidationSummary> = None;
+    let mut last_completed_step = start_step.saturating_sub(1);
+
+    // Log step-0 baseline validation on fresh runs so TensorBoard shows initial vs trained progression.
+    if start_step == 1 {
+        let valid_model = model.valid();
+        let (val_loss, val_metrics) = run_validation_eval(
+            &valid_model,
+            &val_batch,
+            &cfg.loss_config,
+            device,
+            0,
+            true,
+            cfg.tb_image_every > 0,
+            &mut tb_logger,
+        )?;
+        best_val_loss = best_val_loss.min(val_loss);
+        last_val_summary = Some(ValidationSummary::from_metrics(
+            Some(0),
+            1,
+            val_loss,
+            &val_metrics,
+        ));
+    }
+
+    if let Some(max_steps) = cfg.max_steps
+        && start_step > max_steps
+    {
+        eprintln!(
+            "[depixy-train] start_step ({start_step}) already exceeds max_steps ({max_steps}); nothing to run"
+        );
+        return Ok(TrainRunOutcome {
+            start_step,
+            end_step: start_step.saturating_sub(1),
+            step_losses: Vec::new(),
+            final_validation: last_val_summary,
+            last_checkpoint_step,
+        });
+    }
+
+    let mut step = start_step;
+    loop {
+        if let Some(max_steps) = cfg.max_steps
+            && step > max_steps
+        {
+            break;
+        }
+
+        let step_start = Instant::now();
+        let batch = train_loader
+            .next_batch()
+            .with_context(|| format!("data loader failed at step {step}"))?;
+        let (inputs, targets, masks) = clip_batch_to_tensors::<B>(&batch, device);
+
+        let out = model.forward(inputs.clone(), masks.clone());
+        let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &cfg.loss_config);
+
+        let loss_total_val: f32 = loss.total.clone().into_scalar().elem();
+        if !loss_total_val.is_finite() {
+            bail!("non-finite training loss encountered at step {step}: {loss_total_val}");
+        }
+
+        let lr_now = compute_lr(step, cfg);
+        let grads = loss.total.backward();
+        let grad_params = GradientsParams::from_grads(grads, &model);
+        model = optimizer.step(lr_now, model, grad_params);
+        let step_ms = step_start.elapsed().as_secs_f64() * 1000.0;
+
+        if loss_ring.len() >= MAX_RECORDED_LOSS_HISTORY {
+            loss_ring.pop_front();
+        }
+        loss_ring.push_back((step, f64::from(loss_total_val)));
+        last_completed_step = step;
+
+        let should_log = cfg.log_every > 0 && (step % cfg.log_every == 0 || step == start_step);
+        if should_log {
+            let loss_masked: f32 = loss.masked.into_scalar().elem();
+            let loss_unmasked: f32 = loss.unmasked.into_scalar().elem();
+            let loss_grad: f32 = loss.grad.into_scalar().elem();
+            let loss_temporal: f32 = loss.temporal.into_scalar().elem();
+            let train_metrics = compute_depixy_metrics(
+                &out.reconstructed.inner(),
+                &inputs.inner(),
+                &targets.inner(),
+                &masks.inner(),
+            );
+
+            tb_logger.log_scalar("train/loss_total", f64::from(loss_total_val), step as u64);
+            tb_logger.log_scalar("train/loss_masked", f64::from(loss_masked), step as u64);
+            tb_logger.log_scalar("train/loss_unmasked", f64::from(loss_unmasked), step as u64);
+            tb_logger.log_scalar("train/loss_grad", f64::from(loss_grad), step as u64);
+            tb_logger.log_scalar("train/loss_temporal", f64::from(loss_temporal), step as u64);
+            tb_logger.log_scalar(
+                "train/psnr_masked_gain",
+                f64::from(train_metrics.psnr_masked_gain),
+                step as u64,
+            );
+            tb_logger.log_scalar("train/lr", lr_now, step as u64);
+            tb_logger.log_scalar("train/step_ms", step_ms, step as u64);
+            tb_logger.flush_checked()?;
+
+            eprintln!(
+                "[step {step}] loss={loss_total_val:.4} (masked={loss_masked:.4} unmasked={loss_unmasked:.4} grad={loss_grad:.4} temp={loss_temporal:.4}) gain={:+.2}dB lr={lr_now:.2e} {step_ms:.1}ms",
+                train_metrics.psnr_masked_gain
+            );
+        }
+
+        let should_val = cfg.val_every > 0 && step % cfg.val_every == 0;
+        let should_tb_img = cfg.tb_image_every > 0 && step % cfg.tb_image_every == 0;
+        if should_val || should_tb_img {
+            let valid_model = model.valid();
+            let (val_loss, val_metrics) = run_validation_eval(
+                &valid_model,
+                &val_batch,
+                &cfg.loss_config,
+                device,
+                step,
+                should_val,
+                should_tb_img,
+                &mut tb_logger,
+            )?;
+            if should_val {
+                best_val_loss = best_val_loss.min(val_loss);
+                last_val_summary = Some(ValidationSummary::from_metrics(
+                    Some(step),
+                    1,
+                    val_loss,
+                    &val_metrics,
+                ));
+                eprintln!(
+                    "[val {step}] loss={val_loss:.4} masked_in={:.2}dB masked_pred={:.2}dB (gain={:+.2}dB) unmasked={:.2}dB tce={:.4}",
+                    val_metrics.psnr_masked_input,
+                    val_metrics.psnr_masked_pred,
+                    val_metrics.psnr_masked_gain,
+                    val_metrics.psnr_unmasked_pred,
+                    val_metrics.temporal_consistency_error
+                );
+            }
+        }
+
+        if cfg.checkpoint_every > 0 && step % cfg.checkpoint_every == 0 {
+            save_checkpoint(
+                &cfg.checkpoint_dir,
+                step,
+                &run_id,
+                best_val_loss,
+                cfg.seed,
+                &model_cfg,
+                &model,
+                &optimizer,
+                cfg.keep_last_checkpoints,
+            )?;
+            last_checkpoint_step = Some(step);
+            eprintln!(
+                "[ckpt {step}] saved checkpoint to '{}'",
+                cfg.checkpoint_dir.display()
+            );
+        }
+
+        step += 1;
+    }
+
+    // Bounded completion: ensure final validation, checkpoint, summary JSON, and TB flush.
+    if cfg.max_steps.is_some() && last_completed_step >= start_step {
+        let need_final_val = cfg.val_every == 0 || last_completed_step % cfg.val_every != 0;
+        let need_final_img =
+            cfg.tb_image_every > 0 && last_completed_step % cfg.tb_image_every != 0;
+        if need_final_val || need_final_img {
+            let valid_model = model.valid();
+            let (val_loss, val_metrics) = run_validation_eval(
+                &valid_model,
+                &val_batch,
+                &cfg.loss_config,
+                device,
+                last_completed_step,
+                need_final_val || last_val_summary.is_none(),
+                need_final_img,
+                &mut tb_logger,
+            )?;
+            best_val_loss = best_val_loss.min(val_loss);
+            last_val_summary = Some(ValidationSummary::from_metrics(
+                Some(last_completed_step),
+                1,
+                val_loss,
+                &val_metrics,
+            ));
+        }
+
+        if last_checkpoint_step != Some(last_completed_step) {
+            save_checkpoint(
+                &cfg.checkpoint_dir,
+                last_completed_step,
+                &run_id,
+                best_val_loss,
+                cfg.seed,
+                &model_cfg,
+                &model,
+                &optimizer,
+                cfg.keep_last_checkpoints,
+            )?;
+            last_checkpoint_step = Some(last_completed_step);
+        }
+
+        if let Some(summary) = &last_val_summary {
+            summary.write_to_dir(&cfg.checkpoint_dir)?;
+        }
+        tb_logger.flush_checked()?;
+    }
+
+    Ok(TrainRunOutcome {
+        start_step,
+        end_step: last_completed_step,
+        step_losses: loss_ring.into_iter().collect(),
+        final_validation: last_val_summary,
+        last_checkpoint_step,
+    })
+}

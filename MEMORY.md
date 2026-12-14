@@ -33,4 +33,18 @@
 
 ## 5. TensorBoard & `jj` Workflow
 - TensorBoard `2.22.0` runs cleanly via `uvx --from tensorboard tensorboard --bind_all --logdir $TENSORBOARD_LOG_DIR`.
-- Version control uses `jj` (`0.45.1`) with bookmark `main` and git remotes `chaotix` and `github`.
+- Pure-Rust `TensorBoardLogger` encodes `Summary.Image` (`field 4`, `colorspace=3` RGB PNG) and renders `build_depixy_comparison_grid` (`[Input | Target | Prediction | Mask]` across `T` frames). Independent `EventAccumulator` verification confirmed 17 scalar tags and `1030x1288` PNG payloads (`val/depixy_sample`) decode cleanly.
+- Version control uses `jj` (`0.45.1`) with bookmark `main` and git remotes `chaotix` and `github` (always pass `--no-pager` on `jj`).
+
+## 6. M3/M4/M5 Implementation & Verification Learnings
+- **Mosaic detection & calibration (`depixy-data`)**:
+  - Must run on native-resolution decoded frames (`decode_clip_native`) before crop/Lanczos downscaling, because resizing blurs grid boundaries.
+  - Adaptive tile window `(b * 4).max(tile_size)` prevents isolated anime line edges from false-triggering at large `b` (`24, 32`), while tiled `48x48` `4x4` micro-block plateau density catches localized `20%`-area and JPEG-compressed mosaics.
+  - Rejects near-solid fades (`global_std < 0.03`) and static title cards (`inter_frame_mad < 0.002`).
+- **Burn 0.21.0 checkpointing & CUDA training (`depixy-model`, `depixy-train`)**:
+  - `AdamWConfig` (`weight_decay = 1e-4`, `GradientClippingConfig::Norm(1.0)`) + `DepixyNet` (`base_channels = 32`, `Conv3d` temporal bottleneck, `GroupNorm(8)`, `InterpolateMode::Nearest` upsampling) trains cleanly on `Autodiff<Cuda>` on the 8 GiB RTX 2080 at `[B=2, T=5, 3, 256, 256]`.
+  - First-ever CUDA run compiles PTX kernels via NVRTC + CubeCL autotuner (`~230s` on step 1, cached thereafter); steady-state `256x256` NAS-streamed steps run at `~9s/step` with `num_workers = 4`.
+  - Atomic checkpoint staging in `<checkpoint_dir>/.staging_{step}/` writes `model_{step}.bpk`, `optimizer_{step}.mpk` (passing path without `.mpk` to `NamedMpkFileRecorder`), and `meta_{step}.json`, renaming `meta_{step}.json` last before pruning old steps.
+  - On resume, seeding the training `ClipBatchLoader` with `seed + start_step * golden_ratio` avoids replaying step 1 batches while keeping `val_batch` deterministically fixed (`seed ^ 0x5641_4c01`).
+  - Bounded 60-step real-dataset CUDA smoke run (`mise run train:smoke`) dropped training loss (`0.0814` -> `0.0620`) and validation loss (`0.0864` -> `0.0850`) while achieving `psnr_masked_pred = 19.09 dB > psnr_masked_input = 19.08 dB`, `psnr_unmasked_pred = 36.81 dB` (`>= 30.0 dB`), and `temporal_consistency_error = 0.0233` (`< 0.08`).
+
