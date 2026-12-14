@@ -117,15 +117,17 @@ fn cpu_forward_shapes_unclamped_clamped_and_blended() {
     assert_eq!(out.reconstructed.dims(), [b, t, 3, h, w]);
     assert_eq!(out.blended.dims(), [b, t, 3, h, w]);
 
-    // Near-zero head init means raw_reconstructed starts close to inputs
-    let max_init_delta: f32 = (out.raw_reconstructed.clone() - inputs.clone())
-        .abs()
-        .max()
-        .into_scalar()
-        .elem();
+    // Near-zero head init means raw_reconstructed starts near exact identity (`inputs`)
+    let init_delta = (out.raw_reconstructed.clone() - inputs.clone()).abs();
+    let mean_init_delta: f32 = init_delta.clone().mean().into_scalar().elem();
+    let max_init_delta: f32 = init_delta.max().into_scalar().elem();
     assert!(
-        max_init_delta < 0.1,
-        "expected near-zero initial residual delta, got {max_init_delta}"
+        mean_init_delta < 0.001,
+        "expected mean initial residual delta < 0.001, got {mean_init_delta}"
+    );
+    assert!(
+        max_init_delta < 0.01,
+        "expected near-zero initial residual delta < 0.01, got {max_init_delta}"
     );
 
     // Clamped output must lie strictly inside [0.0, 1.0] even on extreme 0.0 / 1.0 boundary inputs
@@ -316,6 +318,16 @@ fn cuda_forward_loss_backward_and_metrics() {
     assert_eq!(out.raw_reconstructed.dims(), [b, t, 3, h, w]);
     assert_eq!(out.reconstructed.dims(), [b, t, 3, h, w]);
     assert_eq!(out.blended.dims(), [b, t, 3, h, w]);
+
+    let mean_init_delta: f32 = (out.raw_reconstructed.clone() - inputs.clone())
+        .abs()
+        .mean()
+        .into_scalar()
+        .elem();
+    assert!(
+        mean_init_delta < 0.001,
+        "expected CUDA mean initial residual delta < 0.001, got {mean_init_delta}"
+    );
 
     let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &loss_cfg);
     let total_val: f32 = loss.total.clone().into_scalar().elem();

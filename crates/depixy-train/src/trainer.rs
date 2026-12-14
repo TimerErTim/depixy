@@ -369,6 +369,7 @@ pub fn run_training<B: AutodiffBackend>(
     B::seed(device, cfg.seed);
 
     let optim_cfg = AdamWConfig::new()
+        .with_epsilon(1e-8)
         .with_weight_decay(1e-4)
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)));
 

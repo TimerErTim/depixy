@@ -147,12 +147,13 @@ impl<B: Backend> DepixyNet<B> {
         let dec1_res1 = ResBlock2d::new(c0, g, slope, device);
         let dec1_res2 = ResBlock2d::new(c0, g, slope, device);
 
-        // Near-zero output head init so initial output starts near identity (`inputs`)
+        // Near-zero output head init so initial output starts near exact identity (`inputs`)
         let head_conv = Conv2dConfig::new([c0, 3], [3, 3])
             .with_padding(PaddingConfig2d::Same)
+            .with_bias(false)
             .with_initializer(Initializer::Normal {
                 mean: 0.0,
-                std: 1e-3,
+                std: 1e-4,
             })
             .init(device);
 

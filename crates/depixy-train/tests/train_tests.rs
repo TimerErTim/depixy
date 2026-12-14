@@ -270,17 +270,17 @@ fn cuda_training_checkpoint_resume_temporal_and_metrics() {
         checkpoint_dir: ckpt_dir.clone(),
         tb_dir: tb_dir.clone(),
         resume: None,
-        max_steps: Some(24),
+        max_steps: Some(30),
         batch_size: 2,
         seq_len: 4,
         image_size: 64,
-        lr: 8e-4,
+        lr: 3e-4,
         warmup_steps: 4,
         lr_cycle_steps: None,
         log_every: 6,
-        val_every: 24,
-        checkpoint_every: 24,
-        tb_image_every: 24,
+        val_every: 30,
+        checkpoint_every: 30,
+        tb_image_every: 30,
         keep_last_checkpoints: 3,
         seed: 42,
         model_config: model_cfg.clone(),
@@ -291,24 +291,24 @@ fn cuda_training_checkpoint_resume_temporal_and_metrics() {
     };
 
     let run1 = run_training::<CudaAutodiff>(&cfg1, &device).expect("CUDA phase 1 training");
-    assert_eq!(run1.end_step, 24);
+    assert_eq!(run1.end_step, 30);
     let (init1, fin1) = assert_loss_decreased(&run1.step_losses).expect("CUDA loss should drop");
     assert!(fin1 < init1);
 
-    // Resume from step 24 -> 48
+    // Resume from step 30 -> 60
     let cfg2 = TrainConfig {
-        resume: Some("24".to_string()),
-        max_steps: Some(48),
-        val_every: 24,
-        checkpoint_every: 24,
-        tb_image_every: 24,
+        resume: Some("30".to_string()),
+        max_steps: Some(60),
+        val_every: 30,
+        checkpoint_every: 30,
+        tb_image_every: 30,
         ..cfg1
     };
     let run2 = run_training::<CudaAutodiff>(&cfg2, &device).expect("CUDA phase 2 resumed training");
-    assert_eq!(run2.start_step, 25);
-    assert_eq!(run2.end_step, 48);
-    assert_eq!(run2.step_losses.first().unwrap().0, 25);
-    assert_eq!(run2.step_losses.last().unwrap().0, 48);
+    assert_eq!(run2.start_step, 31);
+    assert_eq!(run2.end_step, 60);
+    assert_eq!(run2.step_losses.first().unwrap().0, 31);
+    assert_eq!(run2.step_losses.last().unwrap().0, 60);
 
     let val = run2
         .final_validation

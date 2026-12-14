@@ -30,7 +30,7 @@ impl Default for DegradeConfig {
             region_frac_range: [0.18, 0.45],
             max_drift_px_per_frame: 6.0,
             jpeg_prob: 0.75,
-            jpeg_quality_range: [55, 92],
+            jpeg_quality_range: [62, 92],
             feather_px: 1.0,
         }
     }

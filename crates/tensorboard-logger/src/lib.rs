@@ -10,9 +10,11 @@ pub use image_grid::{RgbImage, build_depixy_comparison_grid};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const COLORSPACE_RGB: i64 = 3;
+static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // CRC32C (masked, as TFRecord requires)
@@ -328,7 +330,9 @@ impl TensorBoardLogger {
     /// Create a new logger writing to `log_dir`.
     ///
     /// Creates `log_dir` if it doesn't exist. The event file is named
-    /// `events.out.tfevents.{timestamp}.{hostname}`.
+    /// `events.out.tfevents.{timestamp}.{hostname}.{pid}.{seq}` using atomic
+    /// `create_new` file creation so concurrent or same-second runs never
+    /// overwrite prior event files.
     pub fn new(log_dir: impl AsRef<Path>) -> std::io::Result<Self> {
         let log_dir = log_dir.as_ref();
         fs::create_dir_all(log_dir)?;
@@ -338,10 +342,21 @@ impl TensorBoardLogger {
             .unwrap_or_default()
             .as_secs();
         let hostname = hostname();
-        let filename = format!("events.out.tfevents.{timestamp}.{hostname}");
-        let path = log_dir.join(filename);
-
-        let file = File::create(path)?;
+        let pid = std::process::id();
+        let file = loop {
+            let seq = FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let filename = format!("events.out.tfevents.{timestamp}.{hostname}.{pid}.{seq}");
+            let path = log_dir.join(filename);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => break file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        };
         let mut writer = BufWriter::new(file);
 
         // Write file_version event (required by TensorBoard)
@@ -767,5 +782,36 @@ mod tests {
         assert_eq!(px(&grid4, 16, 0), [32, 32, 32]); // border before mask col
         assert_eq!(px(&grid4, 18, 0), [0, 0, 0]); // mask row 0 = 0.0
         assert_eq!(px(&grid4, 18, 5), [255, 255, 255]); // mask row 1 = 1.0
+    }
+
+    #[test]
+    fn test_multiple_loggers_in_same_second_do_not_collide() {
+        let dir = temp_log_dir("same_second");
+        {
+            let mut l1 = TensorBoardLogger::new(&dir).unwrap();
+            let mut l2 = TensorBoardLogger::new(&dir).unwrap();
+            l1.log_scalar("run/one", 1.0, 0);
+            l2.log_scalar("run/two", 2.0, 1);
+            l1.flush_checked().unwrap();
+            l2.flush_checked().unwrap();
+        }
+
+        let mut files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 2);
+        for f in &files {
+            let name = f.file_name().unwrap().to_string_lossy();
+            assert!(
+                name.starts_with("events.out.tfevents."),
+                "unexpected filename {name}"
+            );
+            let recs = read_tfrecords(f);
+            assert_eq!(recs.len(), 2); // file_version + 1 scalar
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

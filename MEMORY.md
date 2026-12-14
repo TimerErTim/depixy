@@ -32,19 +32,24 @@
   - Never fall back silently to synthetic clips in production `train` / `validate`.
 
 ## 5. TensorBoard & `jj` Workflow
-- TensorBoard `2.22.0` runs cleanly via `uvx --from tensorboard tensorboard --bind_all --logdir $TENSORBOARD_LOG_DIR`.
-- Pure-Rust `TensorBoardLogger` encodes `Summary.Image` (`field 4`, `colorspace=3` RGB PNG) and renders `build_depixy_comparison_grid` (`[Input | Target | Prediction | Mask]` across `T` frames). Independent `EventAccumulator` verification confirmed 17 scalar tags and `1030x1288` PNG payloads (`val/depixy_sample`) decode cleanly.
+- TensorBoard `2.22.0` runs cleanly via `uvx --from tensorboard tensorboard --bind_all --logdir $TENSORBOARD_LOG_DIR` (note: on WSL2, `--bind_all` avoids loopback-only SYN timeout issues from Windows host browsers).
+- Pure-Rust `TensorBoardLogger` encodes `Summary.Image` (`field 4`, `colorspace=3` RGB PNG) using collision-safe `events.out.tfevents.{timestamp}.{hostname}.{pid}.{seq}` filenames with atomic `OpenOptions::create_new(true)` so concurrent or same-second runs never overwrite prior event files.
+- `build_depixy_comparison_grid` renders `[Input | Target | Prediction | Mask]` across `T` frames; independent `EventAccumulator` verification confirmed 17 scalar tags and `968x774` / `1030x1288` PNG payloads (`val/depixy_sample`) decode cleanly.
 - Version control uses `jj` (`0.45.1`) with bookmark `main` and git remotes `chaotix` and `github` (always pass `--no-pager` on `jj`).
 
-## 6. M3/M4/M5 Implementation & Verification Learnings
+## 6. M3/M4/M5 Implementation & Repair Learnings
 - **Mosaic detection & calibration (`depixy-data`)**:
   - Must run on native-resolution decoded frames (`decode_clip_native`) before crop/Lanczos downscaling, because resizing blurs grid boundaries.
   - Adaptive tile window `(b * 4).max(tile_size)` prevents isolated anime line edges from false-triggering at large `b` (`24, 32`), while tiled `48x48` `4x4` micro-block plateau density catches localized `20%`-area and JPEG-compressed mosaics.
   - Rejects near-solid fades (`global_std < 0.03`) and static title cards (`inter_frame_mad < 0.002`).
-- **Burn 0.21.0 checkpointing & CUDA training (`depixy-model`, `depixy-train`)**:
-  - `AdamWConfig` (`weight_decay = 1e-4`, `GradientClippingConfig::Norm(1.0)`) + `DepixyNet` (`base_channels = 32`, `Conv3d` temporal bottleneck, `GroupNorm(8)`, `InterpolateMode::Nearest` upsampling) trains cleanly on `Autodiff<Cuda>` on the 8 GiB RTX 2080 at `[B=2, T=5, 3, 256, 256]`.
-  - First-ever CUDA run compiles PTX kernels via NVRTC + CubeCL autotuner (`~230s` on step 1, cached thereafter); steady-state `256x256` NAS-streamed steps run at `~9s/step` with `num_workers = 4`.
+  - `DegradeConfig::default().jpeg_quality_range` calibrated to `[62, 92]` so unmasked input vs target fidelity stays cleanly `>= 34 dB` while preserving realistic JPEG ringing.
+- **Model init & Burn 0.21.0 optimizer behavior (`depixy-model`, `depixy-train`)**:
+  - `head_conv` uses `with_bias(false)` + `Initializer::Normal { mean: 0.0, std: 1e-4 }` so step-0 predictions start near exact identity (`mean|pred - in| < 0.001`).
+  - Burn 0.21.0 `AdamWConfig` defaults to `epsilon = 1e-5` (1000x larger than PyTorch's `1e-8`). With `head_conv` `std = 1e-4`, initial backbone gradients are `~1.4e-5` (`stem_conv`) vs `~2.6e-2` (`head_conv`), so `depixy-train` sets `.with_epsilon(1e-8)` to keep backbone gradients active.
   - Atomic checkpoint staging in `<checkpoint_dir>/.staging_{step}/` writes `model_{step}.bpk`, `optimizer_{step}.mpk` (passing path without `.mpk` to `NamedMpkFileRecorder`), and `meta_{step}.json`, renaming `meta_{step}.json` last before pruning old steps.
   - On resume, seeding the training `ClipBatchLoader` with `seed + start_step * golden_ratio` avoids replaying step 1 batches while keeping `val_batch` deterministically fixed (`seed ^ 0x5641_4c01`).
-  - Bounded 60-step real-dataset CUDA smoke run (`mise run train:smoke`) dropped training loss (`0.0814` -> `0.0620`) and validation loss (`0.0864` -> `0.0850`) while achieving `psnr_masked_pred = 19.09 dB > psnr_masked_input = 19.08 dB`, `psnr_unmasked_pred = 36.81 dB` (`>= 30.0 dB`), and `temporal_consistency_error = 0.0233` (`< 0.08`).
+- **Bounded smoke training dynamics (`train:smoke`)**:
+  - Keeping `warmup_steps` small relative to `max_steps` (`warmup_steps = 8` vs `max_steps = 100`) avoids starving post-warmup optimization.
+  - However, in 100-step `192x192` real-dataset `train:smoke` (`--lr 8e-4`), `lr = 8e-4` overshoots unmasked regions early (`unmasked` drops to `33.33 dB` at step 25) before `loss_unmasked` pushes `delta` back toward zero (`val 100`: `psnr_masked_gain = -0.00 dB`, `mean|pred-inp|_masked = 0.00279`, `psnr_unmasked_pred = 36.64 dB`, `tce = 0.0250`).
+  - Controlled single-batch `192x192` ablation confirms `lr = 2e-4, eps = 1e-8` avoids overshoot and reaches `+1.40 dB` masked gain (`38.77 dB` unmasked) by step 100, whereas 100 steps on 3,307 diverse real videos with cosine decay (`lr -> 1e-5` by step 100) needs either mask-gated residuals or longer step budgets (`>= 250` steps at `lr = 2e-4..3e-4`) to exceed `+0.25 dB` on validation.
 

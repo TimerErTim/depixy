@@ -71,7 +71,7 @@ run = 'cargo run --release -p depixy-train --features cuda -- train "$@"'
 description = "Run bounded CUDA training smoke validation"
 depends = ["setup:cuda"]
 dir = "{{ config_root }}"
-run = "cargo run --release -p depixy-train --features cuda -- train --max-steps 60 --val-every 20 --checkpoint-every 20 --tb-image-every 20"
+run = "cargo run --release -p depixy-train --features cuda -- train --max-steps 100 --warmup-steps 8 --lr 8e-4 --image-size 192 --val-every 25 --checkpoint-every 50 --tb-image-every 25"
 
 [tasks."run:tensorboard"]
 description = "Run TensorBoard to visualize training metrics and depixelation samples"

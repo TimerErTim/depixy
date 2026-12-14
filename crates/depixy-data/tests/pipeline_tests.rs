@@ -390,7 +390,7 @@ fn test_temporally_stable_pixelation_and_unmasked_preservation() {
         region_frac_range: [0.22, 0.38],
         max_drift_px_per_frame: 6.0,
         jpeg_prob: 0.0, // disable JPEG to test exact unmasked preservation
-        jpeg_quality_range: [55, 92],
+        jpeg_quality_range: [62, 92],
         feather_px: 0.0,
     };
 
@@ -448,6 +448,8 @@ fn test_jpeg_artifact_simulation_quality_delta() {
     let mut rng = StdRng::seed_from_u64(303);
     let src = SyntheticClipSource::new(256, 256);
     let clean_clip = src.generate_clean_clip(3, &mut rng).unwrap();
+
+    assert_eq!(DegradeConfig::default().jpeg_quality_range, [62, 92]);
 
     let cfg_low = DegradeConfig {
         jpeg_prob: 1.0,
