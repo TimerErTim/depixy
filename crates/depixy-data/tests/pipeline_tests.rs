@@ -1,0 +1,610 @@
+use depixy_data::DataError;
+use depixy_data::augment::{AugmentConfig, augment_clip};
+use depixy_data::degrade::{
+    DegradeConfig, apply_jpeg_roundtrip, block_average_frame, degrade_clip,
+};
+use depixy_data::discovery::{
+    VideoIndex, resolve_dataset_dir, resolve_dataset_dir_with_candidates,
+};
+use depixy_data::loader::{
+    ClipBatchData, ClipBatchLoader, DataLoaderConfig, SyntheticClipSource,
+    build_fixed_synthetic_val_batch, build_fixed_val_batch,
+};
+use depixy_data::mosaic_detect::{MosaicFilterConfig, analyze_frame_pixelation, is_clip_clean};
+use depixy_data::video::{
+    RgbFrame, VideoProbeCache, decode_clip_native, probe_video, probe_video_with_cache,
+    sample_clip_start_sec,
+};
+use rand::{SeedableRng, rngs::StdRng};
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("depixy_data_test_{name}_{nanos}"));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn psnr_unmasked(input: &RgbFrame, target: &RgbFrame, mask: &[f32]) -> f64 {
+    let mut mse = 0.0f64;
+    let mut count = 0usize;
+    for (idx, &m) in mask.iter().enumerate() {
+        if m == 0.0 {
+            let off = idx * 3;
+            for c in 0..3 {
+                let d = (f64::from(input.data[off + c]) - f64::from(target.data[off + c])) / 255.0;
+                mse += d * d;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return 100.0;
+    }
+    mse /= count as f64;
+    if mse <= 1e-12 {
+        100.0
+    } else {
+        10.0 * (1.0 / mse).log10()
+    }
+}
+
+#[test]
+fn test_dataset_discovery_priority_and_scan_split() {
+    let root = temp_dir("discovery");
+    let explicit_dir = root.join("explicit");
+    let env_dir = root.join("env");
+    let canon_dir = root.join("canon");
+    let fb1_dir = root.join("fb1");
+    let missing_dir = root.join("does_not_exist");
+
+    fs::create_dir_all(&explicit_dir).unwrap();
+    fs::create_dir_all(&env_dir).unwrap();
+    fs::create_dir_all(&canon_dir).unwrap();
+    fs::create_dir_all(&fb1_dir).unwrap();
+
+    // 1. Explicit overrides env & candidates
+    let res = resolve_dataset_dir_with_candidates(
+        Some(&explicit_dir),
+        Some(&env_dir),
+        &[&canon_dir, &fb1_dir],
+    )
+    .unwrap();
+    assert_eq!(res, explicit_dir);
+
+    // 2. Explicit missing fails hard
+    let err = resolve_dataset_dir_with_candidates(
+        Some(&missing_dir),
+        Some(&env_dir),
+        &[&canon_dir, &fb1_dir],
+    )
+    .unwrap_err();
+    assert!(matches!(err, DataError::DatasetNotFound(_)));
+
+    // 3. Env overrides candidates
+    let res =
+        resolve_dataset_dir_with_candidates(None, Some(&env_dir), &[&canon_dir, &fb1_dir]).unwrap();
+    assert_eq!(res, env_dir);
+
+    // 4. Canonical absent falls back to fb1
+    let res = resolve_dataset_dir_with_candidates(None, None, &[&missing_dir, &fb1_dir]).unwrap();
+    assert_eq!(res, fb1_dir);
+
+    // 5. All missing returns DatasetNotFound
+    let err = resolve_dataset_dir_with_candidates(None, None, &[&missing_dir]).unwrap_err();
+    assert!(matches!(err, DataError::DatasetNotFound(_)));
+
+    // 6. VideoIndex::scan discovers supported extensions and splits deterministically ~95%/5%
+    let scan_dir = root.join("videos");
+    fs::create_dir_all(scan_dir.join("HD/SeriesA")).unwrap();
+    fs::create_dir_all(scan_dir.join("SD/SeriesB")).unwrap();
+    for i in 0..100 {
+        let ext = match i % 4 {
+            0 => "mp4",
+            1 => "MKV",
+            2 => "webm",
+            _ => "avi",
+        };
+        let sub = if i % 2 == 0 {
+            "HD/SeriesA"
+        } else {
+            "SD/SeriesB"
+        };
+        fs::write(
+            scan_dir.join(sub).join(format!("ep_{i:03}.{ext}")),
+            b"dummy",
+        )
+        .unwrap();
+    }
+    fs::write(scan_dir.join("readme.txt"), b"ignore me").unwrap();
+
+    let idx1 = VideoIndex::scan(&scan_dir, 42).unwrap();
+    let idx2 = VideoIndex::scan(&scan_dir, 42).unwrap();
+    assert_eq!(idx1.total_len(), 100);
+    assert_eq!(idx1.train_videos, idx2.train_videos);
+    assert_eq!(idx1.val_videos, idx2.val_videos);
+    assert!(!idx1.train_videos.is_empty());
+    assert!(!idx1.val_videos.is_empty());
+    assert_eq!(idx1.train_videos.len() + idx1.val_videos.len(), 100);
+    for v in &idx1.val_videos {
+        assert!(!idx1.train_videos.contains(v));
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_video_error_handling_on_missing_and_corrupt() {
+    let missing = Path::new("/tmp/depixy_definitely_missing_video_12345.mp4");
+    assert!(matches!(
+        probe_video(missing),
+        Err(DataError::ProbeFailed { .. })
+    ));
+    assert!(matches!(
+        decode_clip_native(missing, 0.0, 5),
+        Err(DataError::ProbeFailed { .. })
+    ));
+
+    let dir = temp_dir("corrupt_vid");
+    let corrupt = dir.join("corrupt.mp4");
+    fs::write(&corrupt, b"not a valid mp4 stream").unwrap();
+    assert!(matches!(
+        probe_video(&corrupt),
+        Err(DataError::ProbeFailed { .. })
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_real_dataset_discovery_probe_and_decode_when_available() {
+    let Ok(dataset_dir) = resolve_dataset_dir(None) else {
+        eprintln!("Skipping real dataset test: dataset directory not mounted on host");
+        return;
+    };
+
+    let index = VideoIndex::scan(&dataset_dir, 42).expect("scan real dataset");
+    assert!(
+        index.total_len() >= 100,
+        "expected >= 100 videos, got {}",
+        index.total_len()
+    );
+    assert!(!index.train_videos.is_empty());
+    assert!(!index.val_videos.is_empty());
+
+    // Probe a couple of videos and verify cache reuse
+    let cache = VideoProbeCache::new();
+    let mut decoded_ok = false;
+    let mut rng = StdRng::seed_from_u64(42);
+
+    for path in index.val_videos.iter().take(5) {
+        let Ok(meta1) = probe_video_with_cache(path, &cache) else {
+            continue;
+        };
+        let meta2 = probe_video_with_cache(path, &cache).expect("cached probe");
+        assert_eq!(meta1.width, meta2.width);
+        assert_eq!(meta1.height, meta2.height);
+        assert!(meta1.width >= 16 && meta1.height >= 16);
+
+        let clip_dur = 5.0 / meta1.fps.max(1.0);
+        let start_sec = sample_clip_start_sec(meta1.duration_sec, clip_dur, &mut rng);
+        if meta1.duration_sec > 60.0 {
+            assert!(start_sec >= meta1.duration_sec * 0.12 - 1e-3);
+            assert!(start_sec <= meta1.duration_sec * 0.88 + 1e-3);
+        }
+
+        if let Ok(frames) = decode_clip_native(path, start_sec, 5) {
+            assert_eq!(frames.len(), 5);
+            for f in &frames {
+                assert_eq!(f.width, meta1.width);
+                assert_eq!(f.height, meta1.height);
+                assert_eq!(
+                    f.data.len(),
+                    (meta1.width as usize) * (meta1.height as usize) * 3
+                );
+            }
+            decoded_ok = true;
+            break;
+        }
+    }
+    assert!(decoded_ok, "expected at least one decodable real video");
+    assert!(!cache.is_empty());
+}
+
+#[test]
+fn test_mosaic_detection_clean_full_frame_and_localized_20_percent() {
+    let mut rng = StdRng::seed_from_u64(101);
+    let src = SyntheticClipSource::new(320, 240);
+    let clean_clip = src.generate_clean_clip(5, &mut rng).unwrap();
+    let cfg = MosaicFilterConfig::default();
+
+    // 1. Clean clip passes
+    let (clean, clean_info) = is_clip_clean(&clean_clip, &cfg);
+    assert!(
+        clean,
+        "expected synthetic clean clip to pass, got {:?}",
+        clean_info
+    );
+
+    // 2. Full-frame synthetic mosaic (b = 12) rejected
+    let full_mosaic: Vec<RgbFrame> = clean_clip
+        .iter()
+        .map(|f| RgbFrame::new(f.width, f.height, block_average_frame(f, 12, 3, 5)).unwrap())
+        .collect();
+    let (is_clean_full, full_info) = is_clip_clean(&full_mosaic, &cfg);
+    assert!(
+        !is_clean_full && full_info.is_already_pixelated,
+        "expected full-frame mosaic to be detected, got {:?}",
+        full_info
+    );
+
+    // 3. Localized ~20% area mosaic (144x108 out of 320x240 = 20.25% area) rejected
+    let localized_mosaic: Vec<RgbFrame> = clean_clip
+        .iter()
+        .map(|f| {
+            let pix = block_average_frame(f, 12, 2, 4);
+            let mut out = f.data.clone();
+            let w = f.width as usize;
+            for y in 60..168 {
+                for x in 88..232 {
+                    let off = (y * w + x) * 3;
+                    out[off] = pix[off];
+                    out[off + 1] = pix[off + 1];
+                    out[off + 2] = pix[off + 2];
+                }
+            }
+            RgbFrame::new(f.width, f.height, out).unwrap()
+        })
+        .collect();
+    let (is_clean_loc, loc_info) = is_clip_clean(&localized_mosaic, &cfg);
+    assert!(
+        !is_clean_loc && loc_info.is_already_pixelated,
+        "expected localized 20% mosaic to be detected, got {:?}",
+        loc_info
+    );
+
+    // 4. Localized 20% mosaic AFTER JPEG compression (q = 75) still detected
+    let localized_jpeg: Vec<RgbFrame> = localized_mosaic
+        .iter()
+        .map(|f| apply_jpeg_roundtrip(f, 75).unwrap())
+        .collect();
+    let (is_clean_loc_jpg, loc_jpg_info) = is_clip_clean(&localized_jpeg, &cfg);
+    assert!(
+        !is_clean_loc_jpg && loc_jpg_info.is_already_pixelated,
+        "expected JPEG-compressed localized mosaic to be detected, got {:?}",
+        loc_jpg_info
+    );
+
+    // 5. Nearly solid dark frame rejected
+    let solid = RgbFrame::blank(128, 128);
+    let solid_analysis = analyze_frame_pixelation(&solid);
+    assert!(solid_analysis.is_already_pixelated);
+
+    // 6. Static title card (identical frames) rejected when motion filter enabled
+    let static_clip = vec![clean_clip[0].clone(); 5];
+    let (is_clean_static, static_info) = is_clip_clean(&static_clip, &cfg);
+    assert!(!is_clean_static && static_info.is_already_pixelated);
+}
+
+#[test]
+fn test_real_dataset_mosaic_calibration_sample() {
+    let Ok(dataset_dir) = resolve_dataset_dir(None) else {
+        return;
+    };
+    let index = VideoIndex::scan(&dataset_dir, 42).unwrap();
+    let cfg = MosaicFilterConfig::default();
+    let mut rng = StdRng::seed_from_u64(777);
+
+    let mut clean_count = 0usize;
+    let mut rejected_count = 0usize;
+    let mut synth_on_real_detected = 0usize;
+    let mut synth_on_real_total = 0usize;
+
+    let step = (index.train_videos.len() / 16).max(1);
+    for path in index.train_videos.iter().step_by(step).take(16) {
+        let Ok(meta) = probe_video(path) else {
+            continue;
+        };
+        let clip_dur = 5.0 / meta.fps.max(1.0);
+        let start_sec = sample_clip_start_sec(meta.duration_sec, clip_dur, &mut rng);
+        let Ok(frames) = decode_clip_native(path, start_sec, 5) else {
+            continue;
+        };
+        let (clean, info) = is_clip_clean(&frames, &cfg);
+        eprintln!(
+            "[calibration] {:?} ({}x{}) -> clean={} score={:.2} plateau={:.3} std={:.3} mad={:?} reason={:?}",
+            path.file_name().unwrap_or_default(),
+            meta.width,
+            meta.height,
+            clean,
+            info.blockiness_score,
+            info.plateau_fraction,
+            info.global_std,
+            info.inter_frame_mad,
+            info.reason
+        );
+        if clean {
+            clean_count += 1;
+            // Verify synthetic localized 20% mosaic overlaid on real clean anime frames is caught!
+            let w = frames[0].width as usize;
+            let h = frames[0].height as usize;
+            let rw = ((w as f32) * 0.45) as usize;
+            let rh = ((h as f32) * 0.45) as usize;
+            let x0 = (w - rw) / 2;
+            let y0 = (h - rh) / 2;
+            let mosaiced: Vec<RgbFrame> = frames
+                .iter()
+                .map(|f| {
+                    let pix = block_average_frame(f, 12, 0, 0);
+                    let mut out = f.data.clone();
+                    for y in y0..(y0 + rh) {
+                        for x in x0..(x0 + rw) {
+                            let off = (y * w + x) * 3;
+                            out[off] = pix[off];
+                            out[off + 1] = pix[off + 1];
+                            out[off + 2] = pix[off + 2];
+                        }
+                    }
+                    let combined = RgbFrame::new(f.width, f.height, out).unwrap();
+                    apply_jpeg_roundtrip(&combined, 80).unwrap()
+                })
+                .collect();
+            synth_on_real_total += 1;
+            let (m_clean, m_info) = is_clip_clean(&mosaiced, &cfg);
+            if !m_clean {
+                synth_on_real_detected += 1;
+            } else {
+                eprintln!(
+                    "[calibration] MISSED localized mosaic on real frame: {:?}",
+                    m_info
+                );
+            }
+        } else {
+            rejected_count += 1;
+        }
+    }
+
+    eprintln!(
+        "[calibration] summary: clean={clean_count} rejected={rejected_count} synth_on_real={synth_on_real_detected}/{synth_on_real_total}"
+    );
+    assert!(clean_count > 0, "expected at least some clean real clips");
+    assert_eq!(
+        synth_on_real_detected, synth_on_real_total,
+        "all real clips with localized mosaic must be detected"
+    );
+}
+
+#[test]
+fn test_temporally_stable_pixelation_and_unmasked_preservation() {
+    let mut rng = StdRng::seed_from_u64(2026);
+    let src = SyntheticClipSource::new(256, 256);
+    let clean_clip = src.generate_clean_clip(5, &mut rng).unwrap();
+
+    let cfg = DegradeConfig {
+        block_size_range: [8, 24],
+        num_regions_range: [1, 1],
+        region_frac_range: [0.22, 0.38],
+        max_drift_px_per_frame: 6.0,
+        jpeg_prob: 0.0, // disable JPEG to test exact unmasked preservation
+        jpeg_quality_range: [55, 92],
+        feather_px: 0.0,
+    };
+
+    let degraded = degrade_clip(&clean_clip, &cfg, &mut rng).unwrap();
+    assert!(degraded.block_size >= 8 && degraded.block_size <= 24);
+    assert!(degraded.jpeg_quality.is_none());
+    assert_eq!(degraded.inputs.len(), 5);
+    assert_eq!(degraded.targets.len(), 5);
+    assert_eq!(degraded.masks.len(), 5);
+
+    // Check smooth box drift across consecutive frames
+    for t in 0..4 {
+        let b0 = degraded.primary_boxes[t];
+        let b1 = degraded.primary_boxes[t + 1];
+        assert!(
+            (b1[0] - b0[0]).abs() <= cfg.max_drift_px_per_frame + 1e-3,
+            "cx jump too large: {} -> {}",
+            b0[0],
+            b1[0]
+        );
+        assert!(
+            (b1[1] - b0[1]).abs() <= cfg.max_drift_px_per_frame + 1e-3,
+            "cy jump too large: {} -> {}",
+            b0[1],
+            b1[1]
+        );
+    }
+
+    // Check unmasked pixels are bit-exact and masked pixels differ
+    for t in 0..5 {
+        let mut unmasked_diff = 0u64;
+        let mut masked_diff = 0u64;
+        let mut masked_count = 0usize;
+        for (idx, &m) in degraded.masks[t].iter().enumerate() {
+            let off = idx * 3;
+            for c in 0..3 {
+                let d = u64::from(
+                    degraded.inputs[t].data[off + c].abs_diff(degraded.targets[t].data[off + c]),
+                );
+                if m == 0.0 {
+                    unmasked_diff += d;
+                } else if m == 1.0 {
+                    masked_diff += d;
+                    masked_count += 1;
+                }
+            }
+        }
+        assert_eq!(unmasked_diff, 0, "unmasked pixels changed at frame {t}");
+        assert!(masked_count > 100 && masked_diff > 0);
+    }
+}
+
+#[test]
+fn test_jpeg_artifact_simulation_quality_delta() {
+    let mut rng = StdRng::seed_from_u64(303);
+    let src = SyntheticClipSource::new(256, 256);
+    let clean_clip = src.generate_clean_clip(3, &mut rng).unwrap();
+
+    let cfg_low = DegradeConfig {
+        jpeg_prob: 1.0,
+        jpeg_quality_range: [55, 55],
+        ..DegradeConfig::default()
+    };
+    let cfg_high = DegradeConfig {
+        jpeg_prob: 1.0,
+        jpeg_quality_range: [92, 92],
+        ..DegradeConfig::default()
+    };
+
+    let mut rng_low = StdRng::seed_from_u64(999);
+    let mut rng_high = StdRng::seed_from_u64(999);
+    let deg_low = degrade_clip(&clean_clip, &cfg_low, &mut rng_low).unwrap();
+    let deg_high = degrade_clip(&clean_clip, &cfg_high, &mut rng_high).unwrap();
+
+    assert_eq!(deg_low.jpeg_quality, Some(55));
+    assert_eq!(deg_high.jpeg_quality, Some(92));
+
+    let psnr_low = psnr_unmasked(&deg_low.inputs[0], &deg_low.targets[0], &deg_low.masks[0]);
+    let psnr_high = psnr_unmasked(
+        &deg_high.inputs[0],
+        &deg_high.targets[0],
+        &deg_high.masks[0],
+    );
+    assert!(
+        psnr_high > psnr_low + 2.0,
+        "expected q=92 PSNR ({psnr_high:.2} dB) > q=55 PSNR ({psnr_low:.2} dB)"
+    );
+    assert!(
+        psnr_low >= 33.0,
+        "expected q=55 unmasked PSNR >= 33 dB, got {psnr_low:.2} dB"
+    );
+}
+
+#[test]
+fn test_clip_consistent_augmentations() {
+    let mut rng = StdRng::seed_from_u64(404);
+    let src = SyntheticClipSource::new(320, 240);
+    let clean_clip = src.generate_clean_clip(5, &mut rng).unwrap();
+    // Duplicate frame 0 across T=5 frames to prove identical transformation across all T frames
+    let identical_clip = vec![clean_clip[0].clone(); 5];
+
+    let cfg = AugmentConfig {
+        target_width: 128,
+        target_height: 128,
+        crop_scale_range: [0.75, 0.9],
+        hflip_prob: 1.0,
+        brightness_delta: 0.08,
+        contrast_range: [0.90, 1.12],
+        saturation_range: [0.88, 1.15],
+        gamma_range: [0.92, 1.08],
+        filter_prob: 1.0,
+    };
+
+    let aug = augment_clip(&identical_clip, &cfg, &mut rng).unwrap();
+    assert_eq!(aug.len(), 5);
+    for t in 0..5 {
+        assert_eq!(aug[t].width, 128);
+        assert_eq!(aug[t].height, 128);
+        assert_eq!(
+            aug[t].data, aug[0].data,
+            "frame {t} diverged from frame 0 under clip-consistent augmentation"
+        );
+    }
+
+    // Verify horizontal flip actually flips left-to-right deterministically
+    let mut asym_data = vec![0u8; 64 * 64 * 3];
+    for y in 0..64 {
+        for x in 0..32 {
+            let off = (y * 64 + x) * 3;
+            asym_data[off] = 240;
+        }
+    }
+    let asym = vec![RgbFrame::new(64, 64, asym_data).unwrap(); 2];
+    let flip_cfg = AugmentConfig {
+        target_width: 64,
+        target_height: 64,
+        crop_scale_range: [1.0, 1.0],
+        hflip_prob: 1.0,
+        brightness_delta: 0.0,
+        contrast_range: [1.0, 1.0],
+        saturation_range: [1.0, 1.0],
+        gamma_range: [1.0, 1.0],
+        filter_prob: 0.0,
+    };
+    let flipped = augment_clip(&asym, &flip_cfg, &mut rng).unwrap();
+    // Left half should now be 0, right half should be 240
+    assert_eq!(flipped[0].data[(10 * 64 + 10) * 3], 0);
+    assert_eq!(flipped[0].data[(10 * 64 + 54) * 3], 240);
+}
+
+#[test]
+fn test_batch_loader_shapes_normalization_and_deterministic_val() {
+    let cfg = DataLoaderConfig {
+        batch_size: 2,
+        seq_len: 5,
+        height: 128,
+        width: 128,
+        num_workers: 2,
+        prefetch_capacity: 4,
+        max_attempts_per_item: 16,
+        seed: 42,
+        ..DataLoaderConfig::default()
+    };
+
+    let loader = ClipBatchLoader::new_synthetic(cfg.clone()).unwrap();
+    let batch: ClipBatchData = loader.next_batch().unwrap();
+    assert_eq!(batch.batch_size, 2);
+    assert_eq!(batch.seq_len, 5);
+    assert_eq!(batch.height, 128);
+    assert_eq!(batch.width, 128);
+    assert_eq!(batch.inputs.len(), 2 * 5 * 3 * 128 * 128);
+    assert_eq!(batch.targets.len(), 2 * 5 * 3 * 128 * 128);
+    assert_eq!(batch.masks.len(), 2 * 5 * 128 * 128);
+
+    for &v in batch
+        .inputs
+        .iter()
+        .chain(batch.targets.iter())
+        .chain(batch.masks.iter())
+    {
+        assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+    }
+
+    // Deterministic fixed synthetic val batch
+    let val1 = build_fixed_synthetic_val_batch(&cfg, 99).unwrap();
+    let val2 = build_fixed_synthetic_val_batch(&cfg, 99).unwrap();
+    assert_eq!(val1.inputs, val2.inputs);
+    assert_eq!(val1.targets, val2.targets);
+    assert_eq!(val1.masks, val2.masks);
+}
+
+#[test]
+fn test_real_batch_loader_and_fixed_val_batch_when_available() {
+    let Ok(dataset_dir) = resolve_dataset_dir(None) else {
+        return;
+    };
+    let index = VideoIndex::scan(&dataset_dir, 42).unwrap();
+    let cfg = DataLoaderConfig {
+        batch_size: 2,
+        seq_len: 5,
+        height: 128,
+        width: 128,
+        num_workers: 2,
+        prefetch_capacity: 2,
+        max_attempts_per_item: 16,
+        seed: 42,
+        ..DataLoaderConfig::default()
+    };
+
+    let val_batch = build_fixed_val_batch(&index, &cfg, 123).expect("fixed val batch");
+    assert_eq!(val_batch.inputs.len(), 2 * 5 * 3 * 128 * 128);
+
+    let loader = ClipBatchLoader::new(index.train_videos.clone(), cfg).unwrap();
+    let train_batch = loader.next_batch().expect("real train batch");
+    assert_eq!(train_batch.inputs.len(), 2 * 5 * 3 * 128 * 128);
+    assert_eq!(train_batch.masks.len(), 2 * 5 * 128 * 128);
+}

@@ -1,0 +1,273 @@
+use burn::module::{Initializer, Module};
+use burn::nn::conv::{Conv2d, Conv2dConfig};
+use burn::nn::{LeakyRelu, LeakyReluConfig, PaddingConfig2d};
+use burn::tensor::Tensor;
+use burn::tensor::backend::Backend;
+
+use crate::blocks::{ChannelSE, NearestConvUpsample, ResBlock2d, TemporalConv3dFuse};
+use crate::config::DepixyModelConfig;
+
+/// Output tensors produced by `DepixyNet::forward`.
+#[derive(Debug, Clone)]
+pub struct DepixyOutput<B: Backend> {
+    /// Unclamped `inputs + delta` (`[B, T, 3, H, W]`), used directly for training loss
+    /// so gradients do not vanish at `[0.0, 1.0]` boundaries.
+    pub raw_reconstructed: Tensor<B, 5>,
+    /// Clamped reconstruction (`raw_reconstructed.clamp(0.0, 1.0)`), used for metrics and visualization.
+    pub reconstructed: Tensor<B, 5>,
+    /// Hard-preserved composite `masks * reconstructed + (1 - masks) * inputs`.
+    pub blended: Tensor<B, 5>,
+}
+
+/// Spatio-Temporal Residual U-Net with Channel Attention & 3D Temporal Fusion.
+#[derive(Module, Debug)]
+pub struct DepixyNet<B: Backend> {
+    // Stem
+    pub stem_conv: Conv2d<B>,
+    pub stem_act: LeakyRelu,
+    pub stem_res: ResBlock2d<B>,
+
+    // Encoder level 1 (H x W, C0)
+    pub enc1_res1: ResBlock2d<B>,
+    pub enc1_res2: ResBlock2d<B>,
+    pub enc1_se: ChannelSE<B>,
+
+    // Downsample 1 + Encoder level 2 (H/2 x W/2, C1 = 2*C0)
+    pub down1_conv: Conv2d<B>,
+    pub enc2_res1: ResBlock2d<B>,
+    pub enc2_res2: ResBlock2d<B>,
+    pub enc2_se: ChannelSE<B>,
+
+    // Downsample 2 + Encoder level 3 (H/4 x W/4, C2 = 4*C0)
+    pub down2_conv: Conv2d<B>,
+    pub enc3_res1: ResBlock2d<B>,
+    pub enc3_res2: ResBlock2d<B>,
+    pub enc3_se: ChannelSE<B>,
+
+    // Downsample 3 -> Bottleneck (H/8 x W/8, C3 = 6*C0)
+    pub down3_conv: Conv2d<B>,
+    pub temporal_blocks: Vec<TemporalConv3dFuse<B>>,
+
+    // Decoder level 3 -> 2 (H/4 x W/4, C2)
+    pub up3: NearestConvUpsample<B>,
+    pub dec3_fuse: Conv2d<B>,
+    pub dec3_res1: ResBlock2d<B>,
+    pub dec3_res2: ResBlock2d<B>,
+    pub dec3_se: ChannelSE<B>,
+
+    // Decoder level 2 -> 1 (H/2 x W/2, C1)
+    pub up2: NearestConvUpsample<B>,
+    pub dec2_fuse: Conv2d<B>,
+    pub dec2_res1: ResBlock2d<B>,
+    pub dec2_res2: ResBlock2d<B>,
+    pub dec2_se: ChannelSE<B>,
+
+    // Decoder level 1 -> 0 (H x W, C0)
+    pub up1: NearestConvUpsample<B>,
+    pub dec1_fuse: Conv2d<B>,
+    pub dec1_res1: ResBlock2d<B>,
+    pub dec1_res2: ResBlock2d<B>,
+
+    // Residual RGB head
+    pub head_conv: Conv2d<B>,
+}
+
+impl<B: Backend> DepixyNet<B> {
+    pub fn new(cfg: &DepixyModelConfig, device: &B::Device) -> Self {
+        let c0 = cfg.base_channels;
+        let c1 = c0 * 2;
+        let c2 = c0 * 4;
+        let c3 = c0 * 6;
+        let g = cfg.num_groups;
+        let slope = cfg.leaky_relu_slope;
+        let se_red = cfg.se_reduction;
+
+        // Stem: [inputs(3), masks(1)] -> C0
+        let stem_conv = Conv2dConfig::new([4, c0], [3, 3])
+            .with_padding(PaddingConfig2d::Same)
+            .init(device);
+        let stem_act = LeakyReluConfig::new().with_negative_slope(slope).init();
+        let stem_res = ResBlock2d::new(c0, g, slope, device);
+
+        // Encoder Level 1 (C0)
+        let enc1_res1 = ResBlock2d::new(c0, g, slope, device);
+        let enc1_res2 = ResBlock2d::new(c0, g, slope, device);
+        let enc1_se = ChannelSE::new(c0, se_red, slope, device);
+
+        // Downsample 1 + Encoder Level 2 (C1)
+        let down1_conv = Conv2dConfig::new([c0, c1], [3, 3])
+            .with_stride([2, 2])
+            .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+            .init(device);
+        let enc2_res1 = ResBlock2d::new(c1, g, slope, device);
+        let enc2_res2 = ResBlock2d::new(c1, g, slope, device);
+        let enc2_se = ChannelSE::new(c1, se_red, slope, device);
+
+        // Downsample 2 + Encoder Level 3 (C2)
+        let down2_conv = Conv2dConfig::new([c1, c2], [3, 3])
+            .with_stride([2, 2])
+            .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+            .init(device);
+        let enc3_res1 = ResBlock2d::new(c2, g, slope, device);
+        let enc3_res2 = ResBlock2d::new(c2, g, slope, device);
+        let enc3_se = ChannelSE::new(c2, se_red, slope, device);
+
+        // Downsample 3 + Spatio-Temporal Bottleneck (C3)
+        let down3_conv = Conv2dConfig::new([c2, c3], [3, 3])
+            .with_stride([2, 2])
+            .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+            .init(device);
+        let temporal_blocks = (0..cfg.num_temporal_blocks.max(1))
+            .map(|_| TemporalConv3dFuse::new(c3, slope, device))
+            .collect();
+
+        // Decoder 3 -> 2 (C2)
+        let up3 = NearestConvUpsample::new(c3, c2, device);
+        let dec3_fuse = Conv2dConfig::new([c2 * 2, c2], [1, 1])
+            .with_padding(PaddingConfig2d::Valid)
+            .init(device);
+        let dec3_res1 = ResBlock2d::new(c2, g, slope, device);
+        let dec3_res2 = ResBlock2d::new(c2, g, slope, device);
+        let dec3_se = ChannelSE::new(c2, se_red, slope, device);
+
+        // Decoder 2 -> 1 (C1)
+        let up2 = NearestConvUpsample::new(c2, c1, device);
+        let dec2_fuse = Conv2dConfig::new([c1 * 2, c1], [1, 1])
+            .with_padding(PaddingConfig2d::Valid)
+            .init(device);
+        let dec2_res1 = ResBlock2d::new(c1, g, slope, device);
+        let dec2_res2 = ResBlock2d::new(c1, g, slope, device);
+        let dec2_se = ChannelSE::new(c1, se_red, slope, device);
+
+        // Decoder 1 -> 0 (C0)
+        let up1 = NearestConvUpsample::new(c1, c0, device);
+        let dec1_fuse = Conv2dConfig::new([c0 * 2, c0], [1, 1])
+            .with_padding(PaddingConfig2d::Valid)
+            .init(device);
+        let dec1_res1 = ResBlock2d::new(c0, g, slope, device);
+        let dec1_res2 = ResBlock2d::new(c0, g, slope, device);
+
+        // Near-zero output head init so initial output starts near identity (`inputs`)
+        let head_conv = Conv2dConfig::new([c0, 3], [3, 3])
+            .with_padding(PaddingConfig2d::Same)
+            .with_initializer(Initializer::Normal {
+                mean: 0.0,
+                std: 1e-3,
+            })
+            .init(device);
+
+        Self {
+            stem_conv,
+            stem_act,
+            stem_res,
+            enc1_res1,
+            enc1_res2,
+            enc1_se,
+            down1_conv,
+            enc2_res1,
+            enc2_res2,
+            enc2_se,
+            down2_conv,
+            enc3_res1,
+            enc3_res2,
+            enc3_se,
+            down3_conv,
+            temporal_blocks,
+            up3,
+            dec3_fuse,
+            dec3_res1,
+            dec3_res2,
+            dec3_se,
+            up2,
+            dec2_fuse,
+            dec2_res1,
+            dec2_res2,
+            dec2_se,
+            up1,
+            dec1_fuse,
+            dec1_res1,
+            dec1_res2,
+            head_conv,
+        }
+    }
+
+    /// Runs the spatio-temporal depixelizer forward pass.
+    ///
+    /// - `inputs`: `[B, T, 3, H, W]` in `[0.0, 1.0]`
+    /// - `masks`: `[B, T, 1, H, W]` in `[0.0, 1.0]`
+    /// - `H` and `W` must be divisible by 8.
+    pub fn forward(&self, inputs: Tensor<B, 5>, masks: Tensor<B, 5>) -> DepixyOutput<B> {
+        let [b, t, _, h, w] = inputs.dims();
+        debug_assert_eq!(h % 8, 0, "height {h} must be divisible by 8");
+        debug_assert_eq!(w % 8, 0, "width {w} must be divisible by 8");
+
+        // Concatenate inputs and masks along channel dim -> [B*T, 4, H, W]
+        let x = Tensor::cat(vec![inputs.clone(), masks.clone()], 2).reshape([b * t, 4, h, w]);
+
+        // Stem
+        let x = self.stem_act.forward(self.stem_conv.forward(x));
+        let x = self.stem_res.forward(x);
+
+        // Encoder Level 1
+        let skip0 = self
+            .enc1_se
+            .forward(self.enc1_res2.forward(self.enc1_res1.forward(x)));
+
+        // Encoder Level 2
+        let e2 = self.down1_conv.forward(skip0.clone());
+        let skip1 = self
+            .enc2_se
+            .forward(self.enc2_res2.forward(self.enc2_res1.forward(e2)));
+
+        // Encoder Level 3
+        let e3 = self.down2_conv.forward(skip1.clone());
+        let skip2 = self
+            .enc3_se
+            .forward(self.enc3_res2.forward(self.enc3_res1.forward(e3)));
+
+        // Downsample 3 -> Spatio-Temporal Bottleneck: [B, C3, T, H/8, W/8]
+        let bneck_2d = self.down3_conv.forward(skip2.clone());
+        let [_, c3, hb, wb] = bneck_2d.dims();
+        let mut bneck_3d = bneck_2d
+            .reshape([b, t, c3, hb, wb])
+            .permute([0, 2, 1, 3, 4]);
+        for block in &self.temporal_blocks {
+            bneck_3d = block.forward(bneck_3d);
+        }
+        let bneck_2d = bneck_3d
+            .permute([0, 2, 1, 3, 4])
+            .reshape([b * t, c3, hb, wb]);
+
+        // Decoder 3 -> 2
+        let d3 = self.up3.forward(bneck_2d);
+        let d3 = self.dec3_fuse.forward(Tensor::cat(vec![d3, skip2], 1));
+        let d3 = self
+            .dec3_se
+            .forward(self.dec3_res2.forward(self.dec3_res1.forward(d3)));
+
+        // Decoder 2 -> 1
+        let d2 = self.up2.forward(d3);
+        let d2 = self.dec2_fuse.forward(Tensor::cat(vec![d2, skip1], 1));
+        let d2 = self
+            .dec2_se
+            .forward(self.dec2_res2.forward(self.dec2_res1.forward(d2)));
+
+        // Decoder 1 -> 0
+        let d1 = self.up1.forward(d2);
+        let d1 = self.dec1_fuse.forward(Tensor::cat(vec![d1, skip0], 1));
+        let d1 = self.dec1_res2.forward(self.dec1_res1.forward(d1));
+
+        // Residual delta head -> [B, T, 3, H, W]
+        let delta = self.head_conv.forward(d1).reshape([b, t, 3, h, w]);
+        let raw_reconstructed = inputs.clone() + delta;
+        let reconstructed = raw_reconstructed.clone().clamp(0.0, 1.0);
+        let inv_masks = masks.clone().neg().add_scalar(1.0);
+        let blended = masks * reconstructed.clone() + inv_masks * inputs;
+
+        DepixyOutput {
+            raw_reconstructed,
+            reconstructed,
+            blended,
+        }
+    }
+}

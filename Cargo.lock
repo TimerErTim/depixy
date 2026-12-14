@@ -1896,6 +1896,7 @@ version = "0.1.0"
 dependencies = [
  "burn",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5024,6 +5025,7 @@ name = "tensorboard-logger"
 version = "0.1.0"
 dependencies = [
  "crc32c",
+ "png",
 ]
 
 [[package]]

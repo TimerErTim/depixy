@@ -1,0 +1,208 @@
+use burn::tensor::backend::Backend;
+use burn::tensor::{ElementConversion, Tensor};
+use serde::{Deserialize, Serialize};
+
+use crate::config::DepixyLossConfig;
+
+/// Composite loss breakdown (`Tensor<B, 1>` scalars of shape `[1]`).
+#[derive(Debug, Clone)]
+pub struct DepixyLossBreakdown<B: Backend> {
+    pub total: Tensor<B, 1>,
+    pub masked: Tensor<B, 1>,
+    pub unmasked: Tensor<B, 1>,
+    pub grad: Tensor<B, 1>,
+    pub temporal: Tensor<B, 1>,
+}
+
+/// Evaluation metrics computed on clamped predictions in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DepixyMetrics {
+    pub psnr_masked_pred: f32,
+    pub psnr_masked_input: f32,
+    pub psnr_masked_gain: f32,
+    pub psnr_unmasked_pred: f32,
+    pub psnr_unmasked_vs_input: f32,
+    pub l1_masked_pred: f32,
+    pub l1_masked_input: f32,
+    pub temporal_consistency_error: f32,
+    pub temporal_flicker_ratio: f32,
+}
+
+/// Computes the composite spatio-temporal training loss over **unclamped** `raw_reconstructed`.
+///
+/// Shapes:
+/// - `raw_reconstructed`: `[B, T, 3, H, W]`
+/// - `targets`: `[B, T, 3, H, W]`
+/// - `masks`: `[B, T, 1, H, W]` in `[0.0, 1.0]`
+pub fn compute_depixy_loss<B: Backend>(
+    raw_reconstructed: &Tensor<B, 5>,
+    targets: &Tensor<B, 5>,
+    masks: &Tensor<B, 5>,
+    cfg: &DepixyLossConfig,
+) -> DepixyLossBreakdown<B> {
+    let device = raw_reconstructed.device();
+    let [_, t, _, h, w] = raw_reconstructed.dims();
+
+    // 1. Masked Charbonnier reconstruction loss
+    let diff = raw_reconstructed.clone() - targets.clone();
+    let eps2 = cfg.charbonnier_eps * cfg.charbonnier_eps;
+    let charbonnier = (diff.clone() * diff.clone() + eps2).sqrt();
+    let mask_denom = masks.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+    let masked = (charbonnier * masks.clone()).sum() / mask_denom;
+
+    // 2. Unmasked L1 identity preservation loss
+    let inv_masks = masks.clone().neg().add_scalar(1.0);
+    let unmasked_denom = inv_masks.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+    let unmasked = (diff.abs() * inv_masks).sum() / unmasked_denom;
+
+    // 3. Spatial gradient / edge preservation loss inside masked regions
+    let grad_x = if w >= 2 {
+        let dx_pred = raw_reconstructed.clone().slice_dim(4, 1..w)
+            - raw_reconstructed.clone().slice_dim(4, 0..w - 1);
+        let dx_targ = targets.clone().slice_dim(4, 1..w) - targets.clone().slice_dim(4, 0..w - 1);
+        let mask_x = masks.clone().slice_dim(4, 1..w) * masks.clone().slice_dim(4, 0..w - 1);
+        let denom_x = mask_x.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+        ((dx_pred - dx_targ).abs() * mask_x).sum() / denom_x
+    } else {
+        Tensor::<B, 1>::zeros([1], &device)
+    };
+
+    let grad_y = if h >= 2 {
+        let dy_pred = raw_reconstructed.clone().slice_dim(3, 1..h)
+            - raw_reconstructed.clone().slice_dim(3, 0..h - 1);
+        let dy_targ = targets.clone().slice_dim(3, 1..h) - targets.clone().slice_dim(3, 0..h - 1);
+        let mask_y = masks.clone().slice_dim(3, 1..h) * masks.clone().slice_dim(3, 0..h - 1);
+        let denom_y = mask_y.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+        ((dy_pred - dy_targ).abs() * mask_y).sum() / denom_y
+    } else {
+        Tensor::<B, 1>::zeros([1], &device)
+    };
+
+    let grad = grad_x + grad_y;
+
+    // 4. Temporal consistency loss across consecutive frames
+    let temporal = if t >= 2 {
+        let dt_pred = raw_reconstructed.clone().slice_dim(1, 1..t)
+            - raw_reconstructed.clone().slice_dim(1, 0..t - 1);
+        let dt_targ = targets.clone().slice_dim(1, 1..t) - targets.clone().slice_dim(1, 0..t - 1);
+        let mask_pair = masks
+            .clone()
+            .slice_dim(1, 1..t)
+            .max_pair(masks.clone().slice_dim(1, 0..t - 1));
+        let denom_t = mask_pair.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+        ((dt_pred - dt_targ).abs() * mask_pair).sum() / denom_t
+    } else {
+        Tensor::<B, 1>::zeros([1], &device)
+    };
+
+    let total = masked.clone().mul_scalar(cfg.w_masked)
+        + unmasked.clone().mul_scalar(cfg.w_unmasked)
+        + grad.clone().mul_scalar(cfg.w_grad)
+        + temporal.clone().mul_scalar(cfg.w_temporal);
+
+    DepixyLossBreakdown {
+        total,
+        masked,
+        unmasked,
+        grad,
+        temporal,
+    }
+}
+
+fn mse_to_psnr(mse: f32) -> f32 {
+    10.0 * (1.0 / mse.max(1e-10)).log10()
+}
+
+/// Computes scalar evaluation metrics on clamped `reconstructed` in `[0.0, 1.0]`.
+pub fn compute_depixy_metrics<B: Backend>(
+    reconstructed: &Tensor<B, 5>,
+    inputs: &Tensor<B, 5>,
+    targets: &Tensor<B, 5>,
+    masks: &Tensor<B, 5>,
+) -> DepixyMetrics {
+    let pred = reconstructed.clone().clamp(0.0, 1.0);
+    let [_, t, _, _, _] = pred.dims();
+
+    let mask_denom = masks.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+    let inv_masks = masks.clone().neg().add_scalar(1.0);
+    let unmasked_denom = inv_masks.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+
+    let err_pred = pred.clone() - targets.clone();
+    let err_input = inputs.clone() - targets.clone();
+    let err_pred_vs_in = pred.clone() - inputs.clone();
+
+    let mse_masked_pred: f32 = ((err_pred.clone() * err_pred.clone() * masks.clone()).sum()
+        / mask_denom.clone())
+    .into_scalar()
+    .elem();
+    let mse_masked_input: f32 = ((err_input.clone() * err_input.clone() * masks.clone()).sum()
+        / mask_denom.clone())
+    .into_scalar()
+    .elem();
+
+    let l1_masked_pred: f32 = ((err_pred.clone().abs() * masks.clone()).sum() / mask_denom.clone())
+        .into_scalar()
+        .elem();
+    let l1_masked_input: f32 = ((err_input.abs() * masks.clone()).sum() / mask_denom)
+        .into_scalar()
+        .elem();
+
+    let mse_unmasked_pred: f32 = ((err_pred.clone() * err_pred * inv_masks.clone()).sum()
+        / unmasked_denom.clone())
+    .into_scalar()
+    .elem();
+    let mse_unmasked_vs_input: f32 = ((err_pred_vs_in.clone() * err_pred_vs_in * inv_masks).sum()
+        / unmasked_denom)
+        .into_scalar()
+        .elem();
+
+    let psnr_masked_pred = mse_to_psnr(mse_masked_pred);
+    let psnr_masked_input = mse_to_psnr(mse_masked_input);
+    let psnr_masked_gain = psnr_masked_pred - psnr_masked_input;
+    let psnr_unmasked_pred = mse_to_psnr(mse_unmasked_pred);
+    let psnr_unmasked_vs_input = mse_to_psnr(mse_unmasked_vs_input);
+
+    let (temporal_consistency_error, temporal_flicker_ratio) = if t >= 2 {
+        let dt_pred = pred.clone().slice_dim(1, 1..t) - pred.slice_dim(1, 0..t - 1);
+        let dt_targ = targets.clone().slice_dim(1, 1..t) - targets.clone().slice_dim(1, 0..t - 1);
+        let mask_pair = masks
+            .clone()
+            .slice_dim(1, 1..t)
+            .max_pair(masks.clone().slice_dim(1, 0..t - 1));
+        let denom_t = mask_pair.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+
+        let tce: f32 = (((dt_pred.clone() - dt_targ.clone()).abs() * mask_pair.clone()).sum()
+            / denom_t.clone())
+        .into_scalar()
+        .elem();
+
+        // Masked standard deviation of temporal deltas
+        let mean_p = (dt_pred.clone() * mask_pair.clone()).sum() / denom_t.clone();
+        let mean_t = (dt_targ.clone() * mask_pair.clone()).sum() / denom_t.clone();
+        let diff_p = dt_pred - mean_p.reshape([1, 1, 1, 1, 1]);
+        let diff_t = dt_targ - mean_t.reshape([1, 1, 1, 1, 1]);
+        let var_p: f32 = ((diff_p.clone() * diff_p * mask_pair.clone()).sum() / denom_t.clone())
+            .into_scalar()
+            .elem();
+        let var_t: f32 = ((diff_t.clone() * diff_t * mask_pair).sum() / denom_t)
+            .into_scalar()
+            .elem();
+        let flicker_ratio = var_p.max(0.0).sqrt() / (var_t.max(0.0).sqrt() + 1e-6);
+
+        (tce, flicker_ratio)
+    } else {
+        (0.0, 1.0)
+    };
+
+    DepixyMetrics {
+        psnr_masked_pred,
+        psnr_masked_input,
+        psnr_masked_gain,
+        psnr_unmasked_pred,
+        psnr_unmasked_vs_input,
+        l1_masked_pred,
+        l1_masked_input,
+        temporal_consistency_error,
+        temporal_flicker_ratio,
+    }
+}

@@ -1,0 +1,354 @@
+use burn::backend::{Autodiff, Flex};
+use burn::tensor::{Distribution, ElementConversion, Tensor, TensorData, backend::Backend};
+use depixy_model::{
+    DepixyLossConfig, DepixyModelConfig, DepixyNet, compute_depixy_loss, compute_depixy_metrics,
+};
+
+type CpuBackend = Flex;
+type CpuAutodiffBackend = Autodiff<Flex>;
+
+fn assert_grad_finite_nonzero<B: burn::tensor::backend::AutodiffBackend, const D: usize>(
+    name: &str,
+    param: &burn::module::Param<Tensor<B, D>>,
+    grads: &B::Gradients,
+) {
+    let grad = param
+        .val()
+        .grad(grads)
+        .unwrap_or_else(|| panic!("missing gradient for {name}"));
+    let data = grad.into_data();
+    let vals = data
+        .to_vec::<f32>()
+        .unwrap_or_else(|e| panic!("failed to read gradient for {name}: {e:?}"));
+    assert!(
+        vals.iter().all(|v| v.is_finite()),
+        "non-finite gradient detected for {name}"
+    );
+    let max_abs = vals.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+    assert!(
+        max_abs > 0.0,
+        "zero gradient detected for {name} (max_abs={max_abs})"
+    );
+}
+
+fn make_synthetic_batch<B: Backend>(
+    b: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    device: &B::Device,
+) -> (Tensor<B, 5>, Tensor<B, 5>, Tensor<B, 5>) {
+    let mut target_data = vec![0.0_f32; b * t * 3 * h * w];
+    let mut input_data = vec![0.0_f32; b * t * 3 * h * w];
+    let mut mask_data = vec![0.0_f32; b * t * h * w];
+
+    for bi in 0..b {
+        for ti in 0..t {
+            let shift = (ti as f32) * 0.03 + (bi as f32) * 0.05;
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = x as f32 / w as f32;
+                    let fy = y as f32 / h as f32;
+                    let in_mask = y >= h / 4 && y < (3 * h) / 4 && x >= w / 4 && x < (3 * w) / 4;
+                    let m = if in_mask { 1.0 } else { 0.0 };
+
+                    let m_idx = ((bi * t + ti) * h + y) * w + x;
+                    mask_data[m_idx] = m;
+
+                    let r = (0.2 + 0.6 * ((fx + shift) * std::f32::consts::PI).sin().abs())
+                        .clamp(0.0, 1.0);
+                    let g = (0.15 + 0.7 * ((fy + shift) * std::f32::consts::PI).cos().abs())
+                        .clamp(0.0, 1.0);
+                    let bl = (0.25 + 0.5 * (fx * fy + shift).fract()).clamp(0.0, 1.0);
+
+                    let channels = [r, g, bl];
+                    for (ci, &tv) in channels.iter().enumerate() {
+                        let idx = (((bi * t + ti) * 3 + ci) * h + y) * w + x;
+                        target_data[idx] = tv;
+                        // Degrade inside mask toward flat gray block
+                        input_data[idx] = if in_mask { 0.5 } else { tv };
+                    }
+                }
+            }
+        }
+    }
+
+    let inputs = Tensor::<B, 5>::from_data(TensorData::new(input_data, [b, t, 3, h, w]), device);
+    let targets = Tensor::<B, 5>::from_data(TensorData::new(target_data, [b, t, 3, h, w]), device);
+    let masks = Tensor::<B, 5>::from_data(TensorData::new(mask_data, [b, t, 1, h, w]), device);
+    (inputs, targets, masks)
+}
+
+#[test]
+fn config_defaults_and_serde_roundtrip() {
+    let model_cfg = DepixyModelConfig::default();
+    assert_eq!(model_cfg.base_channels, 32);
+    assert_eq!(model_cfg.num_groups, 8);
+    assert!((model_cfg.leaky_relu_slope - 0.1).abs() < 1e-9);
+    assert_eq!(model_cfg.se_reduction, 4);
+    assert_eq!(model_cfg.num_temporal_blocks, 2);
+
+    let json = serde_json::to_string(&model_cfg).expect("serialize model config");
+    let decoded: DepixyModelConfig = serde_json::from_str(&json).expect("deserialize model config");
+    assert_eq!(decoded.base_channels, model_cfg.base_channels);
+    assert_eq!(decoded.num_groups, model_cfg.num_groups);
+
+    let loss_cfg = DepixyLossConfig::default();
+    assert!((loss_cfg.w_masked - 1.0).abs() < 1e-6);
+    assert!((loss_cfg.w_unmasked - 0.25).abs() < 1e-6);
+    assert!((loss_cfg.w_grad - 0.20).abs() < 1e-6);
+    assert!((loss_cfg.w_temporal - 0.35).abs() < 1e-6);
+    assert!((loss_cfg.charbonnier_eps - 1e-3).abs() < 1e-6);
+}
+
+#[test]
+fn cpu_forward_shapes_unclamped_clamped_and_blended() {
+    let device = Default::default();
+    CpuBackend::seed(&device, 42);
+
+    let cfg = DepixyModelConfig::new().with_base_channels(16);
+    let model = DepixyNet::<CpuBackend>::new(&cfg, &device);
+
+    let (b, t, h, w) = (2, 3, 32, 32);
+    let (inputs, _targets, masks) = make_synthetic_batch::<CpuBackend>(b, t, h, w, &device);
+
+    let out = model.forward(inputs.clone(), masks.clone());
+    assert_eq!(out.raw_reconstructed.dims(), [b, t, 3, h, w]);
+    assert_eq!(out.reconstructed.dims(), [b, t, 3, h, w]);
+    assert_eq!(out.blended.dims(), [b, t, 3, h, w]);
+
+    // Near-zero head init means raw_reconstructed starts close to inputs
+    let max_init_delta: f32 = (out.raw_reconstructed.clone() - inputs.clone())
+        .abs()
+        .max()
+        .into_scalar()
+        .elem();
+    assert!(
+        max_init_delta < 0.1,
+        "expected near-zero initial residual delta, got {max_init_delta}"
+    );
+
+    // Clamped output must lie strictly inside [0.0, 1.0] even on extreme 0.0 / 1.0 boundary inputs
+    let boundary_inputs = Tensor::<CpuBackend, 5>::random(
+        [1, 2, 3, 32, 32],
+        Distribution::Uniform(0.0, 1.0),
+        &device,
+    )
+    .round(); // exact 0.0 and 1.0 values
+    let boundary_masks = Tensor::<CpuBackend, 5>::ones([1, 2, 1, 32, 32], &device);
+    let boundary_out = model.forward(boundary_inputs, boundary_masks);
+    let min_val: f32 = boundary_out
+        .reconstructed
+        .clone()
+        .min()
+        .into_scalar()
+        .elem();
+    let max_val: f32 = boundary_out
+        .reconstructed
+        .clone()
+        .max()
+        .into_scalar()
+        .elem();
+    assert!(
+        min_val >= 0.0 && max_val <= 1.0,
+        "reconstructed out of [0,1]: [{min_val}, {max_val}]"
+    );
+
+    // Blended must equal inputs exactly where mask == 0.0
+    let inv_masks = masks.clone().neg().add_scalar(1.0);
+    let unmasked_diff: f32 = ((out.blended - inputs) * inv_masks)
+        .abs()
+        .max()
+        .into_scalar()
+        .elem();
+    assert!(
+        unmasked_diff < 1e-6,
+        "blended modified unmasked pixels: max diff = {unmasked_diff}"
+    );
+}
+
+#[test]
+fn cpu_loss_decomposition_and_metrics() {
+    let device = Default::default();
+    let cfg = DepixyLossConfig::default();
+
+    let (b, t, h, w) = (1, 3, 16, 16);
+    let (inputs, targets, masks) = make_synthetic_batch::<CpuBackend>(b, t, h, w, &device);
+
+    // Case 1: Prediction == targets everywhere -> masked ≈ eps, unmasked == 0, grad == 0, temporal == 0
+    let perfect_loss = compute_depixy_loss(&targets, &targets, &masks, &cfg);
+    let m_val: f32 = perfect_loss.masked.into_scalar().elem();
+    let u_val: f32 = perfect_loss.unmasked.into_scalar().elem();
+    let g_val: f32 = perfect_loss.grad.into_scalar().elem();
+    let t_val: f32 = perfect_loss.temporal.into_scalar().elem();
+    assert!((m_val - cfg.charbonnier_eps).abs() < 1e-4, "masked={m_val}");
+    assert!(u_val < 1e-6, "unmasked={u_val}");
+    assert!(g_val < 1e-6, "grad={g_val}");
+    assert!(t_val < 1e-6, "temporal={t_val}");
+
+    // Case 2: Error only inside mask (`inputs` has error only inside mask)
+    let masked_only_loss = compute_depixy_loss(&inputs, &targets, &masks, &cfg);
+    let m2: f32 = masked_only_loss.masked.clone().into_scalar().elem();
+    let u2: f32 = masked_only_loss.unmasked.clone().into_scalar().elem();
+    let g2: f32 = masked_only_loss.grad.clone().into_scalar().elem();
+    let tot2: f32 = masked_only_loss.total.clone().into_scalar().elem();
+    let t2: f32 = masked_only_loss.temporal.clone().into_scalar().elem();
+    assert!(m2 > 0.05, "expected positive masked loss, got {m2}");
+    assert!(u2 < 1e-6, "expected zero unmasked loss, got {u2}");
+    assert!(g2 > 0.01, "expected positive grad loss, got {g2}");
+    let expected_tot =
+        cfg.w_masked * m2 + cfg.w_unmasked * u2 + cfg.w_grad * g2 + cfg.w_temporal * t2;
+    assert!(
+        (tot2 - expected_tot).abs() < 1e-5,
+        "total={tot2} != weighted sum={expected_tot}"
+    );
+
+    // Case 3: Metrics check on improved prediction vs degraded input
+    let improved = inputs.clone() * 0.3 + targets.clone() * 0.7;
+    let metrics = compute_depixy_metrics(&improved, &inputs, &targets, &masks);
+    assert!(
+        metrics.psnr_masked_pred > metrics.psnr_masked_input,
+        "expected pred PSNR ({}) > input PSNR ({})",
+        metrics.psnr_masked_pred,
+        metrics.psnr_masked_input
+    );
+    assert!(metrics.psnr_masked_gain > 0.0);
+    assert!(metrics.l1_masked_pred < metrics.l1_masked_input);
+    assert!(metrics.psnr_unmasked_pred > 80.0);
+    assert!(metrics.temporal_consistency_error < 0.05);
+
+    // Case 4: Flickering prediction degrades temporal consistency error & flicker ratio
+    let flicker_offset = Tensor::<CpuBackend, 5>::from_data(
+        TensorData::new(
+            (0..b * t * 3 * h * w)
+                .map(|i| {
+                    let ti = (i / (3 * h * w)) % t;
+                    if ti % 2 == 0 { 0.2 } else { -0.2 }
+                })
+                .collect::<Vec<f32>>(),
+            [b, t, 3, h, w],
+        ),
+        &device,
+    );
+    let flickering = (targets.clone() + flicker_offset).clamp(0.0, 1.0);
+    let flicker_metrics = compute_depixy_metrics(&flickering, &inputs, &targets, &masks);
+    assert!(
+        flicker_metrics.temporal_consistency_error > 0.2,
+        "expected large temporal error, got {}",
+        flicker_metrics.temporal_consistency_error
+    );
+    assert!(
+        flicker_metrics.temporal_flicker_ratio > 2.0,
+        "expected flicker ratio > 2, got {}",
+        flicker_metrics.temporal_flicker_ratio
+    );
+}
+
+#[test]
+fn cpu_autodiff_gradient_flow_all_stages() {
+    let device = Default::default();
+    CpuAutodiffBackend::seed(&device, 123);
+
+    let cfg = DepixyModelConfig::new().with_base_channels(16);
+    let loss_cfg = DepixyLossConfig::default();
+    let model = DepixyNet::<CpuAutodiffBackend>::new(&cfg, &device);
+
+    let (inputs, targets, masks) =
+        make_synthetic_batch::<CpuAutodiffBackend>(1, 3, 32, 32, &device);
+    let out = model.forward(inputs, masks.clone());
+    let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &loss_cfg);
+
+    let loss_scalar: f32 = loss.total.clone().into_scalar().elem();
+    assert!(loss_scalar.is_finite() && loss_scalar > 0.0);
+
+    let grads = loss.total.backward();
+
+    // Verify gradient flow through every stage of the U-Net
+    assert_grad_finite_nonzero("stem_conv.weight", &model.stem_conv.weight, &grads);
+    assert_grad_finite_nonzero(
+        "enc1_res1.conv1.weight",
+        &model.enc1_res1.conv1.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero("enc2_se.fc1.weight", &model.enc2_se.fc1.weight, &grads);
+    assert_grad_finite_nonzero("down3_conv.weight", &model.down3_conv.weight, &grads);
+    assert_grad_finite_nonzero(
+        "temporal_blocks[0].conv1.weight",
+        &model.temporal_blocks[0].conv1.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero(
+        "temporal_blocks[1].conv2.weight",
+        &model.temporal_blocks[1].conv2.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero("up3.conv.weight", &model.up3.conv.weight, &grads);
+    assert_grad_finite_nonzero("dec2_fuse.weight", &model.dec2_fuse.weight, &grads);
+    assert_grad_finite_nonzero(
+        "dec1_res2.conv2.weight",
+        &model.dec1_res2.conv2.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero("head_conv.weight", &model.head_conv.weight, &grads);
+    if let Some(bias) = &model.head_conv.bias {
+        assert_grad_finite_nonzero("head_conv.bias", bias, &grads);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_forward_loss_backward_and_metrics() {
+    use burn::backend::{Cuda, cuda::CudaDevice};
+
+    type CudaAutodiff = Autodiff<Cuda>;
+
+    let device = CudaDevice::default();
+    CudaAutodiff::seed(&device, 77);
+
+    let cfg = DepixyModelConfig::default(); // full base_channels=32, C3=192
+    let loss_cfg = DepixyLossConfig::default();
+    let model = DepixyNet::<CudaAutodiff>::new(&cfg, &device);
+
+    let (b, t, h, w) = (2, 5, 64, 64);
+    let (inputs, targets, masks) = make_synthetic_batch::<CudaAutodiff>(b, t, h, w, &device);
+
+    let out = model.forward(inputs.clone(), masks.clone());
+    assert_eq!(out.raw_reconstructed.dims(), [b, t, 3, h, w]);
+    assert_eq!(out.reconstructed.dims(), [b, t, 3, h, w]);
+    assert_eq!(out.blended.dims(), [b, t, 3, h, w]);
+
+    let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &loss_cfg);
+    let total_val: f32 = loss.total.clone().into_scalar().elem();
+    assert!(
+        total_val.is_finite() && total_val > 0.0,
+        "unexpected CUDA total loss: {total_val}"
+    );
+
+    let grads = loss.total.backward();
+
+    assert_grad_finite_nonzero("cuda stem_conv.weight", &model.stem_conv.weight, &grads);
+    assert_grad_finite_nonzero(
+        "cuda enc2_res1.conv1.weight",
+        &model.enc2_res1.conv1.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero(
+        "cuda temporal_blocks[0].conv1.weight",
+        &model.temporal_blocks[0].conv1.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero(
+        "cuda temporal_blocks[1].conv2.weight",
+        &model.temporal_blocks[1].conv2.weight,
+        &grads,
+    );
+    assert_grad_finite_nonzero("cuda up3.conv.weight", &model.up3.conv.weight, &grads);
+    assert_grad_finite_nonzero("cuda up1.conv.weight", &model.up1.conv.weight, &grads);
+    assert_grad_finite_nonzero("cuda head_conv.weight", &model.head_conv.weight, &grads);
+
+    let metrics = compute_depixy_metrics(&out.reconstructed, &inputs, &targets, &masks);
+    assert!(metrics.psnr_masked_pred.is_finite());
+    assert!(metrics.psnr_unmasked_pred.is_finite());
+    assert!(metrics.temporal_consistency_error.is_finite());
+    assert!(metrics.temporal_flicker_ratio.is_finite());
+}
