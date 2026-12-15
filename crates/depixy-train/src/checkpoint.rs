@@ -385,6 +385,45 @@ where
     Ok((model, restored_optim, meta))
 }
 
+fn apply_model_burnpack<B: Backend>(
+    model_path: &Path,
+    model_cfg: &DepixyModelConfig,
+    device: &B::Device,
+) -> Result<DepixyNet<B>> {
+    let mut model = DepixyNet::<B>::new(model_cfg, device);
+    let mut store = BurnpackStore::from_file(model_path).auto_extension(false);
+    let apply = model.load_from(&mut store).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to load model checkpoint '{}': {e}",
+            model_path.display()
+        )
+    })?;
+    if !apply.errors.is_empty() || !apply.missing.is_empty() {
+        bail!(
+            "incomplete model restore from '{}': missing={:?}, errors={:?}",
+            model_path.display(),
+            apply.missing,
+            apply.errors
+        );
+    }
+    Ok(model)
+}
+
+fn read_checkpoint_meta(meta_path: &Path) -> Result<CheckpointMeta> {
+    let meta_bytes = fs::read_to_string(meta_path).with_context(|| {
+        format!(
+            "failed to read checkpoint metadata '{}'",
+            meta_path.display()
+        )
+    })?;
+    serde_json::from_str(&meta_bytes).with_context(|| {
+        format!(
+            "failed to parse checkpoint metadata '{}'",
+            meta_path.display()
+        )
+    })
+}
+
 /// Load `DepixyNet<B>` (non-autodiff or autodiff backend) and metadata for validation.
 pub fn load_model_for_validation<B: Backend>(
     checkpoint_dir: &Path,
@@ -411,30 +450,61 @@ pub fn load_model_for_validation<B: Backend>(
         }
     };
 
-    let meta_bytes = fs::read_to_string(&meta_path).with_context(|| {
-        format!(
-            "failed to read checkpoint metadata '{}'",
-            meta_path.display()
-        )
-    })?;
-    let meta: CheckpointMeta = serde_json::from_str(&meta_bytes)?;
+    let meta = read_checkpoint_meta(&meta_path)?;
+    let model = apply_model_burnpack(&model_path, &meta.model_config, device)?;
+    Ok((model, meta))
+}
 
-    let mut model = DepixyNet::<B>::new(&meta.model_config, device);
-    let mut store = BurnpackStore::from_file(&model_path).auto_extension(false);
-    let apply = model.load_from(&mut store).map_err(|e| {
-        anyhow::anyhow!(
-            "failed to load model checkpoint '{}': {e}",
-            model_path.display()
-        )
-    })?;
-    if !apply.errors.is_empty() || !apply.missing.is_empty() {
+/// Load `DepixyNet<B>` directly from either a `.bpk` model file or a checkpoint directory
+/// (preferring `model_best.bpk` over `latest`). Uses sibling `meta_*.json` when available,
+/// falling back to `fallback_cfg` (or `DepixyModelConfig::default()`) otherwise.
+pub fn load_model_from_path<B: Backend>(
+    checkpoint: &Path,
+    fallback_cfg: Option<&DepixyModelConfig>,
+    device: &B::Device,
+) -> Result<(DepixyNet<B>, CheckpointMeta)> {
+    if checkpoint.is_dir() {
+        if checkpoint.join("model_best.bpk").is_file()
+            && checkpoint.join("meta_best.json").is_file()
+        {
+            return load_model_for_validation(checkpoint, ResumeTarget::Best, device);
+        }
+        return load_model_for_validation(checkpoint, ResumeTarget::Latest, device);
+    }
+
+    if !checkpoint.is_file() {
         bail!(
-            "incomplete model restore from '{}': missing={:?}, errors={:?}",
-            model_path.display(),
-            apply.missing,
-            apply.errors
+            "checkpoint path '{}' does not exist or is neither a file nor directory",
+            checkpoint.display()
         );
     }
+
+    let parent = checkpoint.parent().unwrap_or_else(|| Path::new("."));
+    let sibling_meta = checkpoint
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|name| name.strip_prefix("model_"))
+        .and_then(|rest| rest.strip_suffix(".bpk"))
+        .map(|tag| parent.join(format!("meta_{tag}.json")))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let best_meta = parent.join("meta_best.json");
+            best_meta.is_file().then_some(best_meta)
+        });
+
+    let meta = match sibling_meta {
+        Some(meta_path) => read_checkpoint_meta(&meta_path)?,
+        None => CheckpointMeta {
+            step: 0,
+            run_id: "standalone".to_string(),
+            best_val_loss: f64::INFINITY,
+            rng_seed: 42,
+            model_config: fallback_cfg.cloned().unwrap_or_default(),
+            timestamp_utc: Utc::now().to_rfc3339(),
+        },
+    };
+
+    let model = apply_model_burnpack(checkpoint, &meta.model_config, device)?;
     Ok((model, meta))
 }
 

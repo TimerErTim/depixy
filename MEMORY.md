@@ -102,4 +102,17 @@
     - `val 0 -> 4200` (`seq_len=3`, 8 batches): `loss 0.1058 -> 0.0782`, `masked_in=18.82 -> masked_pred=21.08 dB` (**`+2.26 dB`**, beating v1 peak by `+0.66 dB`), `l1_in=0.0749 -> l1_pred=0.0549` (**`-26.7%`**), `unmasked=39.38 dB`, `tce=0.0146` (`-25.9%` vs init).
     - **5-frame held-out validation** (`validate --checkpoint best --num-batches 16 --batch-size 2 --seq-len 5 --image-size 192` on `checkpoint_step=4200`): `loss_total=0.07135`, `psnr_masked_input=19.83 dB -> psnr_masked_pred=22.50 dB` (**`+2.67 dB` gain**), `l1_masked_input=0.06607 -> l1_masked_pred=0.04715` (**`-28.65%`**), `psnr_unmasked_pred=38.24 dB` (`psnr_unmasked_vs_input=44.54 dB`), `temporal_consistency_error=0.0212`, `temporal_flicker_ratio=1.0183` (down from `3.807` in v1).
 
+## 9. Streaming Movie Uncensoring CLI (`depixy-uncensor`)
+- **Binary & `mise` task**: Added [depixy-uncensor.rs](crates/depixy-train/src/bin/depixy-uncensor.rs) and `[tasks."uncensor"]` in `mise.toml` (`cargo run --release -p depixy-train --bin depixy-uncensor --features cuda -- "$@"`).
+- **Direct checkpoint loading**: `load_model_from_path` accepts either a `.bpk` model file (resolving sibling `meta_<tag>.json` or `meta_best.json`, falling back to CLI `--base-channels` / `--num-temporal-blocks`) or a checkpoint directory (preferring `model_best.bpk`).
+- **Localized mask detection (`depixy-data`)**: `detect_mosaic_mask` + `detect_mosaic_masks_temporal` localize periodic grid blocks (`edge_hits >= 2`, `mad <= 0.025`) and flat stepped plateaus, morphologically close + pad + outer-ring feather, and skip clean windows (`0.0` mask -> GPU passthrough).
+- **Streaming `ffmpeg` I/O & codec portability (`video.rs`)**:
+  - Host `ffmpeg` lacks `libx264` but ships `libopenh264`, `libsvtav1`, `libvpx-vp9`, `mpeg4`, and `ffv1`. `VideoFrameWriter` probes `-encoders` once (`OnceLock`) and maps `"auto"` cleanly to `libopenh264` (`-rc_mode quality -b:v <kbps>k`, omitting `-crf`/`-preset` which `libopenh264` rejects).
+  - Never pass unconditional `-shortest` when muxing piped video with source audio: a slightly shorter AAC stream drops trailing video frames (`11` vs `12` frames). Only apply `-t <audio_limit_sec>` when `--max-frames` limits video.
+  - Drain child `stderr` on a background thread in both `VideoFrameReader` and `VideoFrameWriter` to prevent pipe deadlocks.
+- **Verified inference (`infer.rs`, RTX 2080)**:
+  - Overlapping temporal windows (`window_frames=5, temporal_overlap=2`) with cross-faded tails, 8-px aligned spatial tiling (`tile_size=384, tile_overlap=48`) with active-tile skipping, bilinear `process_scale`, and exact unmasked `u8` preservation (`max_unmasked_diff == 0` verified in `cpu_uncensor_video_end_to_end`).
+  - CUDA smoke run on `480x360` 12-frame pixelated anime clip (`model_best.bpk`, step `4200`, `--mask-mode auto`): `total_frames=12`, `processed_frames=12`, `tiles_evaluated=16`, `13.59s`, exact `ffprobe nb_frames=12` (`h264`) and `nb_frames=22` (`aac`) preserved.
+
+
 

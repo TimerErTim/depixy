@@ -3,12 +3,17 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use burn::backend::{Autodiff, Flex, flex::FlexDevice};
-use depixy_data::{DataLoaderConfig, build_fixed_synthetic_val_batch};
-use depixy_model::{DepixyLossConfig, DepixyModelConfig};
+use burn::tensor::backend::Backend;
+use depixy_data::degrade::block_average_frame;
+use depixy_data::{
+    DataLoaderConfig, RgbFrame, VideoEncodeConfig, VideoFrameReader, VideoFrameWriter,
+    build_fixed_synthetic_val_batch,
+};
+use depixy_model::{DepixyLossConfig, DepixyModelConfig, DepixyNet};
 use depixy_train::{
-    TrainConfig, ValidateConfig, assert_loss_decreased, check_temporal_consistency,
-    checkpoint_paths, compute_lr, list_complete_checkpoints, load_model_for_validation,
-    run_training, run_validation,
+    InferConfig, MaskMode, TrainConfig, ValidateConfig, assert_loss_decreased,
+    check_temporal_consistency, checkpoint_paths, compute_lr, list_complete_checkpoints,
+    load_model_for_validation, run_training, run_validation, run_video_uncensor, save_best_model,
 };
 
 type CpuAutodiff = Autodiff<Flex>;
@@ -357,6 +362,174 @@ fn cuda_training_checkpoint_resume_temporal_and_metrics() {
             .any(|w| w == b"\x89PNG\r\n\x1a\n")
     });
     assert!(has_png);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cpu_uncensor_video_end_to_end() {
+    let root = temp_test_dir("uncensor_e2e");
+    let ckpt_dir = root.join("ckpt");
+    let device = FlexDevice;
+    CpuAutodiff::seed(&device, 101);
+
+    let model_cfg = DepixyModelConfig::new()
+        .with_base_channels(16)
+        .with_num_temporal_blocks(1);
+    let model = DepixyNet::<CpuAutodiff>::new(&model_cfg, &device);
+    save_best_model(&ckpt_dir, 10, "e2e", 0.05, 101, &model_cfg, &model).unwrap();
+
+    // Create 8-frame 128x96 synthetic pixelated video (lossless MKV/FFV1 for bit-exact pixel verify)
+    let (w, h, n) = (128u32, 96u32, 8usize);
+    let clean: Vec<RgbFrame> = (0..n)
+        .map(|t| {
+            let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
+            let cx = 64.0f32 + (t as f32) * 3.0;
+            let cy = 48.0f32 + (t as f32) * 1.5;
+            for y in 0..(h as usize) {
+                for x in 0..(w as usize) {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    let inside = dx * dx + dy * dy < 24.0 * 24.0;
+                    let off = (y * (w as usize) + x) * 3;
+                    if inside {
+                        data[off] = 240;
+                        data[off + 1] = 190;
+                        data[off + 2] = 175;
+                    } else {
+                        data[off] = ((60 + y) % 255) as u8;
+                        data[off + 1] = ((90 + x / 2) % 255) as u8;
+                        data[off + 2] = ((140 + t * 4) % 255) as u8;
+                    }
+                }
+            }
+            RgbFrame::new(w, h, data).unwrap()
+        })
+        .collect();
+
+    let (rx, ry, rw, rh) = (32usize, 24usize, 64usize, 48usize);
+    let mut gt_mask = vec![0.0f32; (w as usize) * (h as usize)];
+    for y in ry..ry + rh {
+        for x in rx..rx + rw {
+            gt_mask[y * (w as usize) + x] = 1.0;
+        }
+    }
+    let pixelated: Vec<RgbFrame> = clean
+        .iter()
+        .map(|f| {
+            let block_rgb = block_average_frame(f, 8, 0, 0);
+            let mut out = f.data.clone();
+            for y in ry..ry + rh {
+                for x in rx..rx + rw {
+                    let off = (y * (w as usize) + x) * 3;
+                    out[off..off + 3].copy_from_slice(&block_rgb[off..off + 3]);
+                }
+            }
+            RgbFrame::new(w, h, out).unwrap()
+        })
+        .collect();
+
+    let in_mkv = root.join("in.mkv");
+    let out_mkv = root.join("out.mkv");
+    let enc_mkv = VideoEncodeConfig {
+        width: w,
+        height: h,
+        fps: 24.0,
+        source_for_audio: None,
+        audio_limit_sec: None,
+        video_codec: "ffv1".to_string(),
+        crf: 18,
+        preset: "medium".to_string(),
+        audio_codec: "none".to_string(),
+    };
+    let mut writer = VideoFrameWriter::create(&in_mkv, &enc_mkv).unwrap();
+    for f in &pixelated {
+        writer.write_frame(f).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let mut infer_cfg = InferConfig::new(
+        ckpt_dir.join("model_best.bpk"),
+        in_mkv.clone(),
+        out_mkv.clone(),
+    );
+    infer_cfg.amp_f16 = false;
+    infer_cfg.window_frames = 5;
+    infer_cfg.temporal_overlap = 2;
+    infer_cfg.tile_size = 64;
+    infer_cfg.tile_overlap = 16;
+    infer_cfg.video_codec = "ffv1".to_string();
+    infer_cfg.mask_mode = MaskMode::Rect {
+        x: rx,
+        y: ry,
+        w: rw,
+        h: rh,
+        feather_px: 4,
+    };
+
+    let stats = run_video_uncensor::<Flex>(&infer_cfg, &device).unwrap();
+    assert_eq!(stats.checkpoint_step, 10);
+    assert_eq!(stats.total_frames, n);
+    assert_eq!(stats.processed_frames, n);
+    assert_eq!(stats.passthrough_frames, 0);
+    assert!(stats.tiles_evaluated >= 2);
+
+    let mut reader = VideoFrameReader::open(&out_mkv).unwrap();
+    let mut decoded_out = Vec::new();
+    while let Some(frame) = reader.read_frame().unwrap() {
+        decoded_out.push(frame);
+    }
+    reader.finish().unwrap();
+    assert_eq!(decoded_out.len(), n);
+
+    // Unmasked pixels must remain 100% bit-for-bit identical to input
+    let mut max_unmasked_diff = 0u8;
+    for (out_f, in_f) in decoded_out.iter().zip(pixelated.iter()) {
+        for (px_idx, &m) in gt_mask.iter().enumerate() {
+            if m == 0.0 {
+                let base = px_idx * 3;
+                for c in 0..3 {
+                    max_unmasked_diff =
+                        max_unmasked_diff.max(out_f.data[base + c].abs_diff(in_f.data[base + c]));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        max_unmasked_diff, 0,
+        "expected bit-exact unmasked pixels on ffv1 output"
+    );
+
+    // Clean MP4 with auto-mask must skip GPU tiles and pass through identically
+    let clean_mp4 = root.join("clean.mp4");
+    let clean_out_mp4 = root.join("clean_out.mp4");
+    let enc_mp4 = VideoEncodeConfig {
+        width: w,
+        height: h,
+        fps: 24.0,
+        source_for_audio: None,
+        audio_limit_sec: None,
+        video_codec: "auto".to_string(),
+        crf: 18,
+        preset: "medium".to_string(),
+        audio_codec: "none".to_string(),
+    };
+    let mut clean_writer = VideoFrameWriter::create(&clean_mp4, &enc_mp4).unwrap();
+    for f in &clean {
+        clean_writer.write_frame(f).unwrap();
+    }
+    clean_writer.finish().unwrap();
+
+    let mut auto_cfg = InferConfig::new(ckpt_dir, clean_mp4, clean_out_mp4.clone());
+    auto_cfg.amp_f16 = false;
+    auto_cfg.tile_size = 64;
+    auto_cfg.tile_overlap = 16;
+    let auto_stats = run_video_uncensor::<Flex>(&auto_cfg, &device).unwrap();
+    assert_eq!(auto_stats.total_frames, n);
+    assert_eq!(auto_stats.passthrough_frames, n);
+    assert_eq!(auto_stats.processed_frames, 0);
+    assert_eq!(auto_stats.tiles_evaluated, 0);
+    assert!(clean_out_mp4.is_file());
 
     let _ = fs::remove_dir_all(&root);
 }

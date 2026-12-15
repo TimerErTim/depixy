@@ -16,10 +16,13 @@ use depixy_data::loader::{
     build_fixed_cached_val_batch, build_fixed_cached_val_batches, build_fixed_synthetic_val_batch,
     build_fixed_val_batch,
 };
-use depixy_data::mosaic_detect::{MosaicFilterConfig, analyze_frame_pixelation, is_clip_clean};
+use depixy_data::mosaic_detect::{
+    MosaicFilterConfig, analyze_frame_pixelation, detect_mosaic_mask, detect_mosaic_masks_temporal,
+    is_clip_clean,
+};
 use depixy_data::video::{
-    RgbFrame, VideoProbeCache, decode_clip_native, probe_video, probe_video_with_cache,
-    sample_clip_start_sec,
+    RgbFrame, VideoEncodeConfig, VideoFrameReader, VideoFrameWriter, VideoProbeCache,
+    decode_clip_native, probe_video, probe_video_with_cache, sample_clip_start_sec,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use std::fs;
@@ -810,6 +813,135 @@ fn test_series_stratification_scene_meta_and_diverse_batch_selection() {
     assert_eq!(vb1[0].targets, vb2[0].targets);
     assert_eq!(vb1[1].targets, vb2[1].targets);
     assert_ne!(vb1[0].targets, vb1[1].targets);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_detect_mosaic_mask_localizes_pixelated_region_and_ignores_clean() {
+    let mut rng = StdRng::seed_from_u64(808);
+    let src = SyntheticClipSource::new(256, 256);
+    let clean_clip = src.generate_clean_clip(3, &mut rng).unwrap();
+    let cfg = MosaicFilterConfig::default();
+
+    // Clean frames must yield all-zero mask so inference skips GPU work completely
+    let clean_masks = detect_mosaic_masks_temporal(&clean_clip, &cfg, 8);
+    assert_eq!(clean_masks.len(), 3);
+    for m in &clean_masks {
+        assert!(
+            m.iter().all(|&v| v == 0.0),
+            "expected all-zero mask on clean anime clip"
+        );
+    }
+
+    // Apply synthetic 12x12 mosaic over a contrasting central region across clip frames
+    let mut deg_frames = clean_clip.clone();
+    let (w, h) = (256usize, 256usize);
+    for frame in &mut deg_frames {
+        let block_rgb = block_average_frame(frame, 12, 0, 0);
+        let mut out = frame.data.clone();
+        for y in 64..192 {
+            for x in 64..192 {
+                let off = (y * w + x) * 3;
+                out[off..off + 3].copy_from_slice(&block_rgb[off..off + 3]);
+            }
+        }
+        *frame = RgbFrame::new(w as u32, h as u32, out).unwrap();
+    }
+
+    let deg_masks = detect_mosaic_masks_temporal(&deg_frames, &cfg, 4);
+    let mask = detect_mosaic_mask(&deg_frames[1], &cfg, 4);
+    assert_eq!(mask.len(), w * h);
+    assert_eq!(deg_masks.len(), 3);
+
+    let mut gt_total = 0usize;
+    let mut gt_hit = 0usize;
+    let mut out_total = 0usize;
+    let mut out_fp = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let in_gt = (64..192).contains(&x) && (64..192).contains(&y);
+            let in_pad_margin = (52..204).contains(&x) && (52..204).contains(&y);
+            let mv = mask[y * w + x];
+            if in_gt {
+                gt_total += 1;
+                if mv >= 0.5 {
+                    gt_hit += 1;
+                }
+            } else if !in_pad_margin {
+                out_total += 1;
+                if mv > 0.1 {
+                    out_fp += 1;
+                }
+            }
+        }
+    }
+    let recall = (gt_hit as f64) / (gt_total as f64);
+    let fp_rate = (out_fp as f64) / (out_total as f64);
+    assert!(
+        recall >= 0.70,
+        "expected localized mosaic recall >= 0.70, got {recall:.3}"
+    );
+    assert!(
+        fp_rate <= 0.15,
+        "expected false-positive rate outside mosaic <= 0.15, got {fp_rate:.3}"
+    );
+}
+
+#[test]
+fn test_video_writer_and_reader_streaming_roundtrip() {
+    let root = temp_dir("stream_rw");
+    let out_path = root.join("roundtrip.mp4");
+    let (w, h, n) = (128u32, 96u32, 6usize);
+
+    let mut src_frames = Vec::with_capacity(n);
+    for t in 0..n {
+        let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
+        for y in 0..(h as usize) {
+            for x in 0..(w as usize) {
+                let off = (y * (w as usize) + x) * 3;
+                data[off] = ((x * 2 + t * 20) % 255) as u8;
+                data[off + 1] = ((y * 2 + t * 10) % 255) as u8;
+                data[off + 2] = (((x + y) + t * 15) % 255) as u8;
+            }
+        }
+        src_frames.push(RgbFrame::new(w, h, data).unwrap());
+    }
+
+    let enc_cfg = VideoEncodeConfig {
+        width: w,
+        height: h,
+        fps: 24.0,
+        source_for_audio: None,
+        audio_limit_sec: None,
+        video_codec: "auto".to_string(),
+        crf: 18,
+        preset: "medium".to_string(),
+        audio_codec: "none".to_string(),
+    };
+    let mut writer = VideoFrameWriter::create(&out_path, &enc_cfg).unwrap();
+    for frame in &src_frames {
+        writer.write_frame(frame).unwrap();
+    }
+    writer.finish().unwrap();
+    assert!(out_path.is_file());
+
+    let mut reader = VideoFrameReader::open(&out_path).unwrap();
+    assert_eq!(reader.meta().width, w);
+    assert_eq!(reader.meta().height, h);
+    let mut decoded = Vec::new();
+    while let Some(frame) = reader.read_frame().unwrap() {
+        decoded.push(frame);
+    }
+    reader.finish().unwrap();
+    assert_eq!(decoded.len(), n);
+
+    let empty_mask = vec![0.0f32; (w as usize) * (h as usize)];
+    let psnr = psnr_unmasked(&decoded[3], &src_frames[3], &empty_mask);
+    assert!(
+        psnr >= 28.0,
+        "expected streaming roundtrip PSNR >= 28 dB, got {psnr:.2} dB"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

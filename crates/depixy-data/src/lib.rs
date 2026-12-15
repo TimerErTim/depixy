@@ -28,10 +28,12 @@ pub use loader::{
 };
 pub use mosaic_detect::{
     MosaicAnalysis, MosaicFilterConfig, analyze_frame_pixelation,
-    analyze_frame_pixelation_with_config, is_clip_clean,
+    analyze_frame_pixelation_with_config, detect_mosaic_mask, detect_mosaic_masks_temporal,
+    is_clip_clean,
 };
 pub use video::{
-    RgbFrame, VideoMeta, VideoProbeCache, decode_clip_native, probe_video, sample_clip_start_sec,
+    RgbFrame, VideoEncodeConfig, VideoFrameReader, VideoFrameWriter, VideoMeta, VideoProbeCache,
+    decode_clip_native, probe_video, sample_clip_start_sec,
 };
 
 #[derive(Debug, Error)]
