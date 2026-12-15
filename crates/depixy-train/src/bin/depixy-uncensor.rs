@@ -108,6 +108,10 @@ struct UncensorArgs {
     #[arg(long)]
     no_amp: bool,
 
+    /// Suppress progress bar output on stderr.
+    #[arg(long)]
+    no_progress: bool,
+
     /// Fallback base channels C0 if checkpoint lacks sibling meta_*.json.
     #[arg(long)]
     base_channels: Option<usize>,
@@ -171,6 +175,7 @@ fn main() -> Result<()> {
         preset: args.preset,
         audio_codec: args.audio_codec,
         max_frames: args.max_frames,
+        show_progress: !args.no_progress,
     };
 
     let stats = {

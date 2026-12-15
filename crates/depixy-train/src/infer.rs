@@ -1,5 +1,6 @@
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use burn::tensor::backend::Backend;
@@ -60,6 +61,7 @@ pub struct InferConfig {
     pub preset: String,
     pub audio_codec: String,
     pub max_frames: Option<usize>,
+    pub show_progress: bool,
 }
 
 impl InferConfig {
@@ -81,6 +83,7 @@ impl InferConfig {
             preset: "medium".to_string(),
             audio_codec: "auto".to_string(),
             max_frames: None,
+            show_progress: true,
         }
     }
 }
@@ -585,7 +588,7 @@ pub fn run_video_uncensor<B: Backend>(cfg: &InferConfig, device: &B::Device) -> 
         load_model_from_path::<B>(&cfg.checkpoint, cfg.fallback_model_config.as_ref(), device)?;
     let model = model.with_amp_f16(cfg.amp_f16);
 
-    let mut reader = VideoFrameReader::open(&cfg.input)?;
+    let mut reader = VideoFrameReader::open_with_max_frames(&cfg.input, cfg.max_frames)?;
     let video_meta = reader.meta().clone();
     let enc_cfg = VideoEncodeConfig {
         width: video_meta.width,
@@ -599,6 +602,8 @@ pub fn run_video_uncensor<B: Backend>(cfg: &InferConfig, device: &B::Device) -> 
         audio_codec: cfg.audio_codec.clone(),
     };
     let mut writer = VideoFrameWriter::create(&cfg.output, &enc_cfg)?;
+    let est_total = estimate_total_frames(&video_meta, cfg.max_frames);
+    let mut progress = ProgressReporter::new(cfg.show_progress, est_total, start_time);
 
     let win_len = cfg.window_frames;
     let overlap = cfg.temporal_overlap;
@@ -715,10 +720,12 @@ pub fn run_video_uncensor<B: Backend>(cfg: &InferConfig, device: &B::Device) -> 
 
         let advance = emit_count.max(1);
         buffer.drain(..advance);
+        progress.update(total_written, processed_frames, passthrough_frames);
     }
 
     reader.finish()?;
     writer.finish()?;
+    progress.finish(total_written, processed_frames, passthrough_frames);
 
     Ok(InferStats {
         checkpoint_step: meta.step,
@@ -732,4 +739,172 @@ pub fn run_video_uncensor<B: Backend>(cfg: &InferConfig, device: &B::Device) -> 
         height: video_meta.height,
         fps: video_meta.fps,
     })
+}
+
+fn estimate_total_frames(
+    meta: &depixy_data::VideoMeta,
+    max_frames: Option<usize>,
+) -> Option<usize> {
+    let meta_est = meta.nb_frames.map(|n| n as usize).or_else(|| {
+        (meta.duration_sec.is_finite()
+            && meta.duration_sec > 0.0
+            && meta.fps.is_finite()
+            && meta.fps > 0.0)
+            .then_some((meta.duration_sec * meta.fps).round() as usize)
+    });
+    let capped = match (meta_est, max_frames) {
+        (Some(e), Some(m)) => Some(e.min(m)),
+        (None, Some(m)) => Some(m),
+        (Some(e), None) => Some(e),
+        (None, None) => None,
+    };
+    capped.filter(|&n| n > 0)
+}
+
+fn format_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    if mins >= 60 {
+        let hours = mins / 60;
+        let m = mins % 60;
+        format!("{hours:02}:{m:02}:{rem:02}")
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
+}
+
+fn format_progress_line(
+    written: usize,
+    est_total: Option<usize>,
+    processed: usize,
+    passthrough: usize,
+    elapsed_sec: f64,
+) -> String {
+    let fps = if elapsed_sec > 1e-6 {
+        (written as f64) / elapsed_sec
+    } else {
+        0.0
+    };
+    if let Some(tot) = est_total.filter(|&n| n > 0) {
+        let ratio = ((written as f64) / (tot as f64)).clamp(0.0, 1.0);
+        let width = 20usize;
+        let filled = ((ratio * (width as f64)).round() as usize).min(width);
+        let bar = format!("{}{}", "#".repeat(filled), "-".repeat(width - filled));
+        let pct = ratio * 100.0;
+        let eta_sec = if written >= tot || fps <= 1e-6 {
+            0.0
+        } else {
+            ((tot - written) as f64) / fps
+        };
+        format!(
+            "[depixy-uncensor] [{bar}] {pct:5.1}% {written}/{tot} | proc={processed} skip={passthrough} | {fps:.1} fps | {} / ETA {}",
+            format_mmss(elapsed_sec),
+            format_mmss(eta_sec)
+        )
+    } else {
+        format!(
+            "[depixy-uncensor] frame {written} | proc={processed} skip={passthrough} | {fps:.1} fps | {}",
+            format_mmss(elapsed_sec)
+        )
+    }
+}
+
+struct ProgressReporter {
+    enabled: bool,
+    is_tty: bool,
+    est_total: Option<usize>,
+    start: Instant,
+    last_emit: Instant,
+    short_clip: bool,
+}
+
+impl ProgressReporter {
+    fn new(enabled: bool, est_total: Option<usize>, start: Instant) -> Self {
+        let is_tty = std::io::stderr().is_terminal();
+        let short_clip = est_total.is_some_and(|n| n <= 60);
+        Self {
+            enabled,
+            is_tty,
+            est_total,
+            start,
+            last_emit: start,
+            short_clip,
+        }
+    }
+
+    fn update(&mut self, written: usize, processed: usize, passthrough: usize) {
+        if !self.enabled || written == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let interval = if self.is_tty {
+            Duration::from_millis(100)
+        } else if self.short_clip {
+            Duration::from_millis(0)
+        } else {
+            Duration::from_secs(2)
+        };
+        if now.duration_since(self.last_emit) < interval {
+            return;
+        }
+        self.last_emit = now;
+        let line = format_progress_line(
+            written,
+            self.est_total,
+            processed,
+            passthrough,
+            now.duration_since(self.start).as_secs_f64(),
+        );
+        if self.is_tty {
+            eprint!("\r\x1b[2K{line}");
+        } else {
+            eprintln!("{line}");
+        }
+        let _ = std::io::stderr().flush();
+    }
+
+    fn finish(&mut self, written: usize, processed: usize, passthrough: usize) {
+        if !self.enabled {
+            return;
+        }
+        let line = format_progress_line(
+            written,
+            self.est_total,
+            processed,
+            passthrough,
+            self.start.elapsed().as_secs_f64(),
+        );
+        if self.is_tty {
+            eprintln!("\r\x1b[2K{line}");
+        } else {
+            eprintln!("{line}");
+        }
+        let _ = std::io::stderr().flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_progress_line;
+
+    #[test]
+    fn progress_line_formats_known_total_clamped_and_unknown() {
+        let known = format_progress_line(120, Some(240), 48, 72, 10.0);
+        assert!(known.contains("[##########----------]"), "got: {known}");
+        assert!(known.contains("50.0% 120/240"), "got: {known}");
+        assert!(known.contains("proc=48 skip=72"), "got: {known}");
+        assert!(known.contains("12.0 fps"), "got: {known}");
+        assert!(known.contains("00:10 / ETA 00:10"), "got: {known}");
+
+        let clamped = format_progress_line(250, Some(240), 250, 0, 20.0);
+        assert!(clamped.contains("[####################]"), "got: {clamped}");
+        assert!(clamped.contains("100.0% 250/240"), "got: {clamped}");
+        assert!(clamped.contains("ETA 00:00"), "got: {clamped}");
+
+        let unknown = format_progress_line(120, None, 48, 72, 10.0);
+        assert!(unknown.contains("frame 120"), "got: {unknown}");
+        assert!(unknown.contains("proc=48 skip=72"), "got: {unknown}");
+        assert!(!unknown.contains("ETA"), "got: {unknown}");
+    }
 }

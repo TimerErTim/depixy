@@ -387,6 +387,10 @@ pub struct VideoFrameReader {
 
 impl VideoFrameReader {
     pub fn open(path: &Path) -> Result<Self, DataError> {
+        Self::open_with_max_frames(path, None)
+    }
+
+    pub fn open_with_max_frames(path: &Path, max_frames: Option<usize>) -> Result<Self, DataError> {
         let meta = probe_video(path)?;
         let frame_bytes = (meta.width as usize)
             .checked_mul(meta.height as usize)
@@ -396,11 +400,12 @@ impl VideoFrameReader {
                 reason: "frame dimensions overflow".to_string(),
             })?;
 
-        let child = Command::new("ffmpeg")
-            .arg("-v")
-            .arg("error")
-            .arg("-i")
-            .arg(path)
+        let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-v").arg("error").arg("-i").arg(path);
+        if let Some(limit) = max_frames {
+            cmd.arg("-frames:v").arg(limit.to_string());
+        }
+        let child = cmd
             .arg("-f")
             .arg("rawvideo")
             .arg("-pix_fmt")
