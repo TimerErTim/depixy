@@ -1,9 +1,10 @@
 use burn::backend::{Autodiff, Flex};
 use burn::tensor::{Distribution, ElementConversion, Tensor, TensorData, backend::Backend};
 use depixy_model::{
-    DepixyLossConfig, DepixyModelConfig, DepixyNet, compute_depixy_loss, compute_depixy_metrics,
-    partition_spatiotemporal_windows, select_window_size, temporal_shift_5d,
-    unpartition_spatiotemporal_windows,
+    DepixyLossConfig, DepixyModelConfig, DepixyNet, PatchDiscriminator, compute_depixy_loss,
+    compute_depixy_metrics, compute_discriminator_lsgan_loss, compute_feature_matching_loss,
+    compute_generator_lsgan_loss, partition_spatiotemporal_windows, select_window_size,
+    temporal_shift_5d, unpartition_spatiotemporal_windows,
 };
 
 type CpuBackend = Flex;
@@ -399,6 +400,43 @@ fn cuda_forward_loss_backward_and_metrics() {
     assert!(metrics.temporal_flicker_ratio.is_finite());
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_patch_discriminator_amp_forward_backward() {
+    use burn::backend::{Cuda, cuda::CudaDevice};
+
+    type CudaAutodiff = Autodiff<Cuda>;
+
+    let device = CudaDevice::default();
+    CudaAutodiff::seed(&device, 88);
+
+    let disc = PatchDiscriminator::<CudaAutodiff>::new(&device).with_amp_f16(true);
+    let (real, _, masks) = make_synthetic_batch::<CudaAutodiff>(2, 3, 64, 64, &device);
+    let (fake, _, _) = make_synthetic_batch::<CudaAutodiff>(2, 3, 64, 64, &device);
+
+    let (real_logits, real_feats) = disc.forward_features(real, masks.clone());
+    let (fake_logits, fake_feats) = disc.forward_features(fake, masks.clone());
+    assert_eq!(real_logits.dims(), [6, 1, 8, 8]);
+    assert_eq!(fake_feats.len(), 4);
+
+    let d_loss = compute_discriminator_lsgan_loss(&real_logits, &fake_logits, &masks);
+    let fm_loss = compute_feature_matching_loss(&fake_feats, &real_feats);
+    let loss = d_loss.mul_scalar(65536.0) + fm_loss.mul_scalar(65536.0);
+    let loss_val: f32 = loss.clone().into_scalar().elem();
+    assert!(
+        loss_val.is_finite(),
+        "non-finite cuda disc loss: {loss_val}"
+    );
+
+    let grads = loss.backward();
+    assert_grad_finite_nonzero("cuda disc.stem.weight", &disc.stem.weight, &grads);
+    assert_grad_finite_nonzero("cuda disc.s1.conv.weight", &disc.s1.conv.weight, &grads);
+    assert_grad_finite_nonzero("cuda disc.s2.conv.weight", &disc.s2.conv.weight, &grads);
+    assert_grad_finite_nonzero("cuda disc.s3.conv.weight", &disc.s3.conv.weight, &grads);
+    assert_grad_finite_nonzero("cuda disc.s4.conv.weight", &disc.s4.conv.weight, &grads);
+    assert_grad_finite_nonzero("cuda disc.head.weight", &disc.head.weight, &grads);
+}
+
 #[test]
 fn spatiotemporal_window_partition_roundtrip_and_non_div4() {
     let device = Default::default();
@@ -488,4 +526,52 @@ fn temporal_shift_replicate_boundary_and_t1_identity() {
             );
         }
     }
+}
+
+#[test]
+fn cpu_patch_discriminator_lsgan_fm_and_laplacian_grad_flow() {
+    let device = Default::default();
+    CpuAutodiffBackend::seed(&device, 123);
+
+    let disc = PatchDiscriminator::<CpuAutodiffBackend>::new(&device);
+    // Check both H=40 and H=64 patch output dimensions
+    let (in40, _, m40) = make_synthetic_batch::<CpuAutodiffBackend>(1, 2, 40, 40, &device);
+    assert_eq!(disc.forward_logits(in40, m40).dims(), [2, 1, 5, 5]);
+
+    let (inputs, targets, masks) =
+        make_synthetic_batch::<CpuAutodiffBackend>(2, 2, 64, 64, &device);
+    let (real_logits, real_feats) = disc.forward_features(targets.clone(), masks.clone());
+    let (fake_logits, fake_feats) = disc.forward_features(inputs.clone(), masks.clone());
+    assert_eq!(real_logits.dims(), [4, 1, 8, 8]);
+    assert_eq!(fake_feats.len(), 4);
+
+    let g_adv = compute_generator_lsgan_loss(&fake_logits, &masks);
+    let d_ls = compute_discriminator_lsgan_loss(&real_logits, &fake_logits, &masks);
+    let fm = compute_feature_matching_loss(&fake_feats, &real_feats);
+    let g_adv_v: f32 = g_adv.clone().into_scalar().elem();
+    let d_ls_v: f32 = d_ls.clone().into_scalar().elem();
+    let fm_v: f32 = fm.clone().into_scalar().elem();
+    assert!(g_adv_v.is_finite() && g_adv_v >= 0.0);
+    assert!(d_ls_v.is_finite() && d_ls_v >= 0.0);
+    assert!(fm_v.is_finite() && fm_v > 0.0);
+
+    let grads = (d_ls + fm).backward();
+    assert_grad_finite_nonzero("disc.stem.weight", &disc.stem.weight, &grads);
+    assert_grad_finite_nonzero("disc.s1.conv.weight", &disc.s1.conv.weight, &grads);
+    assert_grad_finite_nonzero("disc.s2.conv.weight", &disc.s2.conv.weight, &grads);
+    assert_grad_finite_nonzero("disc.s3.conv.weight", &disc.s3.conv.weight, &grads);
+    assert_grad_finite_nonzero("disc.s4.conv.weight", &disc.s4.conv.weight, &grads);
+    assert_grad_finite_nonzero("disc.head.weight", &disc.head.weight, &grads);
+
+    // Check w_laplacian=0 vs w_laplacian=0.15 on compute_depixy_loss
+    let loss_no_lap = compute_depixy_loss(&inputs, &targets, &masks, &DepixyLossConfig::default());
+    let lap_cfg = DepixyLossConfig::default().with_w_laplacian(0.15);
+    let loss_with_lap = compute_depixy_loss(&inputs, &targets, &masks, &lap_cfg);
+    let z_lap: f32 = loss_no_lap.laplacian.into_scalar().elem();
+    let nz_lap: f32 = loss_with_lap.laplacian.into_scalar().elem();
+    let t0: f32 = loss_no_lap.total.into_scalar().elem();
+    let t1: f32 = loss_with_lap.total.into_scalar().elem();
+    assert!(z_lap.abs() < 1e-6);
+    assert!(nz_lap > 0.01);
+    assert!(((t1 - t0) - 0.15 * nz_lap).abs() < 1e-5);
 }

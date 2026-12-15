@@ -13,7 +13,8 @@ use depixy_model::{DepixyLossConfig, DepixyModelConfig, DepixyNet};
 use depixy_train::{
     InferConfig, MaskMode, TrainConfig, ValidateConfig, assert_loss_decreased,
     check_temporal_consistency, checkpoint_paths, compute_lr, list_complete_checkpoints,
-    load_model_for_validation, run_training, run_validation, run_video_uncensor, save_best_model,
+    load_model_for_validation, load_model_from_path, run_training, run_validation,
+    run_video_uncensor, save_best_model,
 };
 
 type CpuAutodiff = Autodiff<Flex>;
@@ -146,6 +147,7 @@ fn cpu_bounded_training_checkpoint_resume_temporal_and_tensorboard() {
         use_synthetic_for_test: true,
         num_workers: 1,
         run_id: "cpu-test".to_string(),
+        ..TrainConfig::default()
     };
 
     let device = FlexDevice;
@@ -305,6 +307,7 @@ fn cuda_training_checkpoint_resume_temporal_and_metrics() {
         use_synthetic_for_test: true,
         num_workers: 2,
         run_id: "cuda-test".to_string(),
+        ..TrainConfig::default()
     };
 
     let run1 = run_training::<CudaAutodiff>(&cfg1, &device).expect("CUDA phase 1 training");
@@ -530,6 +533,79 @@ fn cpu_uncensor_video_end_to_end() {
     assert_eq!(auto_stats.processed_frames, 0);
     assert_eq!(auto_stats.tiles_evaluated, 0);
     assert!(clean_out_mp4.is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cpu_stage2_init_weights_and_patchgan_smoke() {
+    let root = temp_test_dir("stage2_gan");
+    let s1_dir = root.join("s1");
+    let s2_dir = root.join("s2");
+    let tb_dir = root.join("tb");
+    let device = FlexDevice;
+    CpuAutodiff::seed(&device, 202);
+
+    let model_cfg = DepixyModelConfig::new()
+        .with_base_channels(16)
+        .with_num_temporal_blocks(1);
+    let init_model = DepixyNet::<CpuAutodiff>::new(&model_cfg, &device);
+    save_best_model(&s1_dir, 50, "stage1", 0.07, 202, &model_cfg, &init_model).unwrap();
+
+    let cfg = TrainConfig {
+        checkpoint_dir: s2_dir.clone(),
+        tb_dir: tb_dir.clone(),
+        init_weights: Some(s1_dir.join("model_best.bpk")),
+        max_steps: Some(6),
+        batch_size: 1,
+        seq_len: 2,
+        image_size: 32,
+        lr: 2e-4,
+        warmup_steps: 2,
+        log_every: 2,
+        val_every: 6,
+        checkpoint_every: 6,
+        tb_image_every: 6,
+        keep_last_checkpoints: 2,
+        seed: 303,
+        grad_accum_steps: 2,
+        val_batches: 1,
+        w_adv: 0.015,
+        w_fm: 0.05,
+        gan_start_step: 2,
+        gan_ramp_steps: 2,
+        disc_lr_ratio: 0.5,
+        model_config: model_cfg,
+        loss_config: DepixyLossConfig::default().with_w_laplacian(0.12),
+        use_synthetic_for_test: true,
+        num_workers: 1,
+        run_id: "stage2-smoke".to_string(),
+        ..TrainConfig::default()
+    };
+
+    let outcome = run_training::<CpuAutodiff>(&cfg, &device).expect("Stage 2 CPU smoke");
+    assert_eq!(outcome.start_step, 1);
+    assert_eq!(outcome.end_step, 6);
+    assert!(
+        outcome.step_losses.iter().all(|&(_, l)| l.is_finite()),
+        "expected all Stage 2 losses finite"
+    );
+
+    let tf_files = find_tfevents_files(&tb_dir);
+    assert!(!tf_files.is_empty());
+    let any_has_gan_tags = tf_files.iter().any(|p| {
+        let bytes = fs::read(p).unwrap();
+        bytes.windows(12).any(|w| w == b"train/loss_d")
+            && bytes.windows(16).any(|w| w == b"train/loss_g_adv")
+    });
+    assert!(
+        any_has_gan_tags,
+        "expected train/loss_d and train/loss_g_adv scalar tags in Stage 2 .tfevents"
+    );
+
+    let (_loaded, meta) =
+        load_model_from_path::<Flex>(&s2_dir.join("model_best.bpk"), None, &device).unwrap();
+    assert!(meta.step == 0 || meta.step == 6);
 
     let _ = fs::remove_dir_all(&root);
 }

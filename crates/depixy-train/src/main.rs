@@ -134,6 +134,34 @@ struct TrainArgs {
     /// Number of spatio-temporal attention blocks in `DepixyNet` bottleneck.
     #[arg(long, default_value_t = 2)]
     num_temporal_blocks: usize,
+
+    /// Optional Stage 1 checkpoint file or directory to warm-start model weights (fresh step=1 optimizer).
+    #[arg(long)]
+    init_weights: Option<PathBuf>,
+
+    /// Weight for 2nd-order Laplacian edge/detail loss inside & around masks (Stage 2).
+    #[arg(long, default_value_t = 0.0)]
+    w_laplacian: f32,
+
+    /// Weight for LSGAN adversarial loss (Stage 2).
+    #[arg(long, default_value_t = 0.0)]
+    w_adv: f32,
+
+    /// Weight for discriminator multi-scale feature-matching loss (Stage 2).
+    #[arg(long, default_value_t = 0.0)]
+    w_fm: f32,
+
+    /// Step to activate discriminator & adversarial losses.
+    #[arg(long, default_value_t = 200)]
+    gan_start_step: usize,
+
+    /// Steps over which adversarial and feature-matching loss weights linearly ramp from 0 to 1.
+    #[arg(long, default_value_t = 250)]
+    gan_ramp_steps: usize,
+
+    /// Discriminator learning rate multiplier relative to generator LR.
+    #[arg(long, default_value_t = 0.5)]
+    disc_lr_ratio: f64,
 }
 
 #[derive(Args, Debug)]
@@ -201,6 +229,34 @@ struct ValidateArgs {
     /// Number of spatio-temporal attention blocks in `DepixyNet` bottleneck.
     #[arg(long, default_value_t = 2)]
     num_temporal_blocks: usize,
+
+    /// Optional Stage 1 checkpoint file or directory to warm-start model weights (fresh step=1 optimizer).
+    #[arg(long)]
+    init_weights: Option<PathBuf>,
+
+    /// Weight for 2nd-order Laplacian edge/detail loss inside & around masks (Stage 2).
+    #[arg(long, default_value_t = 0.0)]
+    w_laplacian: f32,
+
+    /// Weight for LSGAN adversarial loss (Stage 2).
+    #[arg(long, default_value_t = 0.0)]
+    w_adv: f32,
+
+    /// Weight for discriminator multi-scale feature-matching loss (Stage 2).
+    #[arg(long, default_value_t = 0.0)]
+    w_fm: f32,
+
+    /// Step to activate discriminator & adversarial losses.
+    #[arg(long, default_value_t = 200)]
+    gan_start_step: usize,
+
+    /// Steps over which adversarial and feature-matching loss weights linearly ramp from 0 to 1.
+    #[arg(long, default_value_t = 250)]
+    gan_ramp_steps: usize,
+
+    /// Discriminator learning rate multiplier relative to generator LR.
+    #[arg(long, default_value_t = 0.5)]
+    disc_lr_ratio: f64,
 }
 
 #[derive(Args, Debug)]
@@ -247,6 +303,7 @@ fn main() -> Result<()> {
             let model_config = DepixyModelConfig::new()
                 .with_base_channels(args.base_channels)
                 .with_num_temporal_blocks(args.num_temporal_blocks);
+            let loss_config = DepixyLossConfig::default().with_w_laplacian(args.w_laplacian);
             let cfg = TrainConfig {
                 data_dir: args.data_dir,
                 cache_dir: args.cache_dir,
@@ -270,8 +327,14 @@ fn main() -> Result<()> {
                 grad_accum_steps: args.grad_accum_steps.max(1),
                 val_batches: args.val_batches.max(1),
                 target_psnr_gain: args.target_psnr_gain,
+                init_weights: args.init_weights,
+                w_adv: args.w_adv,
+                w_fm: args.w_fm,
+                gan_start_step: args.gan_start_step,
+                gan_ramp_steps: args.gan_ramp_steps,
+                disc_lr_ratio: args.disc_lr_ratio,
                 model_config,
-                loss_config: DepixyLossConfig::default(),
+                loss_config,
                 use_synthetic_for_test: false,
                 num_workers: args.num_workers,
                 run_id: "default".to_string(),

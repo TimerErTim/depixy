@@ -16,13 +16,16 @@ use depixy_data::{
     resolve_dataset_dir,
 };
 use depixy_model::{
-    DepixyLossConfig, DepixyMetrics, DepixyModelConfig, DepixyNet, compute_depixy_loss,
-    compute_depixy_metrics,
+    DepixyLossConfig, DepixyMetrics, DepixyModelConfig, DepixyNet, PatchDiscriminator,
+    compute_depixy_loss, compute_depixy_metrics, compute_discriminator_lsgan_loss,
+    compute_feature_matching_loss, compute_generator_lsgan_loss,
 };
 use serde::{Deserialize, Serialize};
 use tensorboard_logger::{RgbImage, TensorBoardLogger, build_depixy_comparison_grid};
 
-use crate::checkpoint::{ResumeTarget, load_checkpoint, save_best_model, save_checkpoint};
+use crate::checkpoint::{
+    ResumeTarget, load_checkpoint, load_model_from_path, save_best_model, save_checkpoint,
+};
 
 const MAX_RECORDED_LOSS_HISTORY: usize = 10_000;
 const AMP_INIT_LOSS_SCALE: f32 = 32768.0;
@@ -52,9 +55,9 @@ impl<B: AutodiffBackend> ModuleVisitor<B> for GradScaleAndCheckVisitor<'_, B::In
     }
 }
 
-fn unscale_and_check_gradients<B: AutodiffBackend>(
+fn unscale_and_check_gradients<B: AutodiffBackend, M: Module<B>>(
     grads: &mut GradientsParams,
-    model: &DepixyNet<B>,
+    module: &M,
     inv_scale: f32,
 ) -> bool {
     let finite_probe = {
@@ -63,7 +66,7 @@ fn unscale_and_check_gradients<B: AutodiffBackend>(
             inv_scale,
             finite_probe: None,
         };
-        model.visit(&mut visitor);
+        module.visit(&mut visitor);
         visitor.finite_probe
     };
     let Some(probe) = finite_probe else {
@@ -100,10 +103,10 @@ impl<B: AutodiffBackend> ModuleVisitor<B> for GradAccumVisitor<'_, B::InnerBacke
     }
 }
 
-fn accumulate_gradients<B: AutodiffBackend>(
+fn accumulate_gradients<B: AutodiffBackend, M: Module<B>>(
     accum: &mut GradientsParams,
     micro: &mut GradientsParams,
-    model: &DepixyNet<B>,
+    module: &M,
     factor: f32,
 ) -> bool {
     let finite_probe = {
@@ -113,7 +116,7 @@ fn accumulate_gradients<B: AutodiffBackend>(
             factor,
             finite_probe: None,
         };
-        model.visit(&mut visitor);
+        module.visit(&mut visitor);
         visitor.finite_probe
     };
     let Some(probe) = finite_probe else {
@@ -125,6 +128,18 @@ fn accumulate_gradients<B: AutodiffBackend>(
 
 fn default_one() -> usize {
     1
+}
+
+fn default_gan_start_step() -> usize {
+    200
+}
+
+fn default_gan_ramp_steps() -> usize {
+    250
+}
+
+fn default_disc_lr_ratio() -> f64 {
+    0.5
 }
 
 /// Training configuration matching the `train` CLI contract.
@@ -157,6 +172,18 @@ pub struct TrainConfig {
     pub val_batches: usize,
     #[serde(default)]
     pub target_psnr_gain: Option<f32>,
+    #[serde(default)]
+    pub init_weights: Option<PathBuf>,
+    #[serde(default)]
+    pub w_adv: f32,
+    #[serde(default)]
+    pub w_fm: f32,
+    #[serde(default = "default_gan_start_step")]
+    pub gan_start_step: usize,
+    #[serde(default = "default_gan_ramp_steps")]
+    pub gan_ramp_steps: usize,
+    #[serde(default = "default_disc_lr_ratio")]
+    pub disc_lr_ratio: f64,
     pub model_config: DepixyModelConfig,
     pub loss_config: DepixyLossConfig,
     /// Strictly internal toggle for unit/integration tests without real video files.
@@ -194,6 +221,12 @@ impl Default for TrainConfig {
             grad_accum_steps: 1,
             val_batches: 1,
             target_psnr_gain: None,
+            init_weights: None,
+            w_adv: 0.0,
+            w_fm: 0.0,
+            gan_start_step: 200,
+            gan_ramp_steps: 250,
+            disc_lr_ratio: 0.5,
             model_config: DepixyModelConfig::default(),
             loss_config: DepixyLossConfig::default(),
             use_synthetic_for_test: false,
@@ -397,6 +430,12 @@ fn validate_train_config(cfg: &TrainConfig) -> Result<()> {
     if cfg.lr <= 0.0 || !cfg.lr.is_finite() {
         bail!("learning rate must be finite and > 0, got {}", cfg.lr);
     }
+    if cfg.resume.is_some() && cfg.init_weights.is_some() {
+        bail!("--resume and --init-weights are mutually exclusive");
+    }
+    if cfg.w_adv < 0.0 || cfg.w_fm < 0.0 || cfg.disc_lr_ratio < 0.0 {
+        bail!("w_adv, w_fm, and disc_lr_ratio must be >= 0");
+    }
     Ok(())
 }
 
@@ -556,6 +595,21 @@ pub fn run_training<B: AutodiffBackend>(
             meta.best_val_loss,
             meta.run_id,
         )
+    } else if let Some(init_path) = &cfg.init_weights {
+        let (loaded_model, meta) =
+            load_model_from_path::<B>(init_path, Some(&cfg.model_config), device)?;
+        eprintln!(
+            "[depixy-train] Initialized model weights from '{}' (source step={}), starting fresh at step=1",
+            init_path.display(),
+            meta.step
+        );
+        (
+            loaded_model,
+            meta.model_config,
+            1usize,
+            f64::INFINITY,
+            cfg.run_id.clone(),
+        )
     } else {
         (
             DepixyNet::<B>::new(&cfg.model_config, device),
@@ -711,6 +765,17 @@ pub fn run_training<B: AutodiffBackend>(
     let mut consecutive_target_hits: usize = 0;
     let mut stopped_on_target = false;
 
+    let gan_enabled = cfg.w_adv > 0.0 || cfg.w_fm > 0.0;
+    let disc_optim_cfg = AdamWConfig::new()
+        .with_epsilon(1e-8)
+        .with_weight_decay(1e-4)
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(0.5)));
+    let mut disc =
+        gan_enabled.then(|| PatchDiscriminator::<B>::new(device).with_amp_f16(cfg.amp_f16));
+    let mut disc_optimizer = gan_enabled.then(|| disc_optim_cfg.init::<B, PatchDiscriminator<B>>());
+    let mut amp_loss_scale_d = AMP_INIT_LOSS_SCALE;
+    let mut amp_finite_steps_d: usize = 0;
+
     let mut step = start_step;
     loop {
         if let Some(max_steps) = cfg.max_steps
@@ -722,119 +787,222 @@ pub fn run_training<B: AutodiffBackend>(
         let step_start = Instant::now();
         let lr_now = compute_lr(step, cfg);
         let should_log = cfg.log_every > 0 && (step % cfg.log_every == 0 || step == start_step);
+        let gan_active = gan_enabled && step >= cfg.gan_start_step;
+        let gan_ramp = if gan_active {
+            ((step - cfg.gan_start_step + 1) as f32 / (cfg.gan_ramp_steps.max(1) as f32))
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
-        let (loss_total_val, last_log_state) = if accum_steps == 1 {
+        let mut accum_grads_g = GradientsParams::new();
+        let mut accum_grads_d = GradientsParams::new();
+        let mut all_finite_g = true;
+        let mut all_finite_d = true;
+        let mut sum_loss_val = 0.0f32;
+        let mut executed_micros = 0usize;
+        let mut last_log_state = None;
+        let mut sum_g_adv = 0.0f32;
+        let mut sum_g_fm = 0.0f32;
+        let mut sum_d_loss = 0.0f32;
+        let mut sum_d_real = 0.0f32;
+        let mut sum_d_fake = 0.0f32;
+
+        for micro_idx in 0..accum_steps {
             let batch = train_loader
                 .next_batch()
-                .with_context(|| format!("data loader failed at step {step}"))?;
+                .with_context(|| format!("data loader failed at step {step}.{micro_idx}"))?;
             let (inputs, targets, masks) = clip_batch_to_tensors::<B>(&batch, device);
-
             let out = model.forward(inputs.clone(), masks.clone());
-            let loss =
+            let sup_loss =
                 compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &cfg.loss_config);
-            let loss_total_tensor = loss.total.clone().inner();
+            let sup_total_tensor = sup_loss.total.clone().inner();
+
+            let (g_total, fake_comp_inner, micro_g_adv, micro_g_fm) = if gan_active {
+                let d_ref = disc.as_ref().expect("disc present when gan_active");
+                let inv_masks = masks.clone().neg().add_scalar(1.0);
+                let fake_comp =
+                    masks.clone() * out.raw_reconstructed.clone() + inv_masks * targets.clone();
+                let fake_inner = fake_comp.clone().inner();
+
+                let disc_valid = d_ref.valid();
+                let (_real_logits_v, real_feats_v) =
+                    disc_valid.forward_features(targets.clone().inner(), masks.clone().inner());
+                let real_feats: Vec<Tensor<B, 4>> =
+                    real_feats_v.into_iter().map(Tensor::from_inner).collect();
+
+                let (fake_logits_g, fake_feats_g) =
+                    d_ref.forward_features(fake_comp, masks.clone());
+                let g_adv = compute_generator_lsgan_loss(&fake_logits_g, &masks);
+                let g_fm = compute_feature_matching_loss(&fake_feats_g, &real_feats);
+                let adv_val: f32 = g_adv.clone().into_scalar().elem();
+                let fm_val: f32 = g_fm.clone().into_scalar().elem();
+
+                let combined = sup_loss.total.clone()
+                    + g_adv.mul_scalar(cfg.w_adv * gan_ramp)
+                    + g_fm.mul_scalar(cfg.w_fm * gan_ramp);
+                (combined, Some(fake_inner), adv_val, fm_val)
+            } else {
+                (sup_loss.total.clone(), None, 0.0, 0.0)
+            };
+
+            let loss_val: f32 = sup_total_tensor.into_scalar().elem();
+            sum_loss_val += loss_val;
+            sum_g_adv += micro_g_adv;
+            sum_g_fm += micro_g_fm;
+            executed_micros += 1;
 
             if cfg.amp_f16 {
-                let grads = loss.total.clone().mul_scalar(amp_loss_scale).backward();
-                let mut grad_params = GradientsParams::from_grads(grads, &model);
-                let grads_finite =
-                    unscale_and_check_gradients(&mut grad_params, &model, 1.0 / amp_loss_scale);
-                if grads_finite {
-                    model = optimizer.step(lr_now, model, grad_params);
-                    amp_finite_steps += 1;
-                    if amp_finite_steps >= AMP_GROWTH_INTERVAL {
-                        amp_loss_scale = (amp_loss_scale * 2.0).min(AMP_MAX_LOSS_SCALE);
-                        amp_finite_steps = 0;
+                let grads_g = g_total.mul_scalar(amp_loss_scale).backward();
+                let mut micro_grads_g = GradientsParams::from_grads(grads_g, &model);
+                let factor_g = 1.0 / (amp_loss_scale * accum_steps as f32);
+                let finite_g = if accum_steps == 1 {
+                    let ok = unscale_and_check_gradients(
+                        &mut micro_grads_g,
+                        &model,
+                        1.0 / amp_loss_scale,
+                    );
+                    if ok {
+                        accum_grads_g = micro_grads_g;
                     }
+                    ok
                 } else {
-                    amp_loss_scale = (amp_loss_scale * 0.5).max(AMP_MIN_LOSS_SCALE);
-                    amp_finite_steps = 0;
-                    eprintln!(
-                        "[step {step}] AMP non-finite gradient detected; skipping optimizer step (loss_scale -> {amp_loss_scale})"
+                    accumulate_gradients(&mut accum_grads_g, &mut micro_grads_g, &model, factor_g)
+                };
+                if !finite_g {
+                    all_finite_g = false;
+                }
+            } else {
+                let grads_g = g_total.backward();
+                let mut micro_grads_g = GradientsParams::from_grads(grads_g, &model);
+                if accum_steps == 1 {
+                    accum_grads_g = micro_grads_g;
+                } else {
+                    let factor_g = 1.0 / (accum_steps as f32);
+                    let _ = accumulate_gradients(
+                        &mut accum_grads_g,
+                        &mut micro_grads_g,
+                        &model,
+                        factor_g,
                     );
                 }
-            } else {
-                let grads = loss.total.clone().backward();
-                let grad_params = GradientsParams::from_grads(grads, &model);
-                model = optimizer.step(lr_now, model, grad_params);
             }
 
-            let loss_val: f32 = loss_total_tensor.into_scalar().elem();
-            let log_state = if should_log {
-                Some((loss, out.reconstructed.inner(), inputs, targets, masks))
-            } else {
-                None
-            };
-            (loss_val, log_state)
-        } else {
-            let mut accum_grads = GradientsParams::new();
-            let mut all_finite = true;
-            let mut sum_loss_val = 0.0f32;
-            let mut executed_micros = 0usize;
-            let mut last_log_state = None;
-
-            for micro_idx in 0..accum_steps {
-                let batch = train_loader
-                    .next_batch()
-                    .with_context(|| format!("data loader failed at step {step}.{micro_idx}"))?;
-                let (inputs, targets, masks) = clip_batch_to_tensors::<B>(&batch, device);
-                let out = model.forward(inputs.clone(), masks.clone());
-                let loss =
-                    compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &cfg.loss_config);
-                let loss_total_tensor = loss.total.clone().inner();
+            if let (Some(fake_inner), Some(d_ref)) = (fake_comp_inner, disc.as_ref()) {
+                let fake_det = Tensor::<B, 5>::from_inner(fake_inner);
+                let real_det = Tensor::<B, 5>::from_inner(targets.clone().inner());
+                let masks_det = Tensor::<B, 5>::from_inner(masks.clone().inner());
+                let real_logits = d_ref.forward_logits(real_det, masks_det.clone());
+                let fake_logits = d_ref.forward_logits(fake_det, masks_det.clone());
+                let d_real_mean: f32 = real_logits.clone().inner().mean().into_scalar().elem();
+                let d_fake_mean: f32 = fake_logits.clone().inner().mean().into_scalar().elem();
+                let d_loss =
+                    compute_discriminator_lsgan_loss(&real_logits, &fake_logits, &masks_det);
+                let d_val: f32 = d_loss.clone().into_scalar().elem();
+                sum_d_loss += d_val;
+                sum_d_real += d_real_mean;
+                sum_d_fake += d_fake_mean;
 
                 if cfg.amp_f16 {
-                    let grads = loss.total.clone().mul_scalar(amp_loss_scale).backward();
-                    let mut micro_grads = GradientsParams::from_grads(grads, &model);
-                    let factor = 1.0 / (amp_loss_scale * accum_steps as f32);
-                    let micro_finite =
-                        accumulate_gradients(&mut accum_grads, &mut micro_grads, &model, factor);
-                    let micro_loss: f32 = loss_total_tensor.into_scalar().elem();
-                    sum_loss_val += micro_loss;
-                    executed_micros += 1;
-                    if !micro_finite {
-                        all_finite = false;
-                        break;
+                    let grads_d = d_loss.mul_scalar(amp_loss_scale_d).backward();
+                    let mut micro_grads_d = GradientsParams::from_grads(grads_d, d_ref);
+                    let factor_d = 1.0 / (amp_loss_scale_d * accum_steps as f32);
+                    let finite_d = if accum_steps == 1 {
+                        let ok = unscale_and_check_gradients(
+                            &mut micro_grads_d,
+                            d_ref,
+                            1.0 / amp_loss_scale_d,
+                        );
+                        if ok {
+                            accum_grads_d = micro_grads_d;
+                        }
+                        ok
+                    } else {
+                        accumulate_gradients(
+                            &mut accum_grads_d,
+                            &mut micro_grads_d,
+                            d_ref,
+                            factor_d,
+                        )
+                    };
+                    if !finite_d {
+                        all_finite_d = false;
                     }
                 } else {
-                    let grads = loss.total.clone().backward();
-                    let mut micro_grads = GradientsParams::from_grads(grads, &model);
-                    let factor = 1.0 / (accum_steps as f32);
-                    let _ =
-                        accumulate_gradients(&mut accum_grads, &mut micro_grads, &model, factor);
-                    let micro_loss: f32 = loss_total_tensor.into_scalar().elem();
-                    sum_loss_val += micro_loss;
-                    executed_micros += 1;
-                }
-
-                if should_log && micro_idx + 1 == accum_steps {
-                    last_log_state =
-                        Some((loss, out.reconstructed.inner(), inputs, targets, masks));
+                    let grads_d = d_loss.backward();
+                    let mut micro_grads_d = GradientsParams::from_grads(grads_d, d_ref);
+                    if accum_steps == 1 {
+                        accum_grads_d = micro_grads_d;
+                    } else {
+                        let factor_d = 1.0 / (accum_steps as f32);
+                        let _ = accumulate_gradients(
+                            &mut accum_grads_d,
+                            &mut micro_grads_d,
+                            d_ref,
+                            factor_d,
+                        );
+                    }
                 }
             }
 
-            if !cfg.amp_f16 || all_finite {
-                model = optimizer.step(lr_now, model, accum_grads);
+            if should_log && micro_idx + 1 == accum_steps {
+                last_log_state =
+                    Some((sup_loss, out.reconstructed.inner(), inputs, targets, masks));
+            }
+            if cfg.amp_f16 && !all_finite_g {
+                break;
+            }
+        }
+
+        if !cfg.amp_f16 || all_finite_g {
+            model = optimizer.step(lr_now, model, accum_grads_g);
+            if cfg.amp_f16 {
+                amp_finite_steps += 1;
+                if amp_finite_steps >= AMP_GROWTH_INTERVAL {
+                    amp_loss_scale = (amp_loss_scale * 2.0).min(AMP_MAX_LOSS_SCALE);
+                    amp_finite_steps = 0;
+                }
+            }
+        } else {
+            amp_loss_scale = (amp_loss_scale * 0.5).max(AMP_MIN_LOSS_SCALE);
+            amp_finite_steps = 0;
+            eprintln!(
+                "[step {step}] AMP non-finite G gradient detected; skipping G step (loss_scale -> {amp_loss_scale})"
+            );
+        }
+
+        let avg_d_loss = sum_d_loss / (executed_micros.max(1) as f32);
+        if gan_active && (!cfg.amp_f16 || all_finite_g) {
+            if !cfg.amp_f16 || all_finite_d {
+                if avg_d_loss >= 0.05
+                    && let (Some(d_mod), Some(mut d_opt)) = (disc.take(), disc_optimizer.take())
+                {
+                    let d_lr = lr_now * cfg.disc_lr_ratio;
+                    disc = Some(d_opt.step(d_lr, d_mod, accum_grads_d));
+                    disc_optimizer = Some(d_opt);
+                }
                 if cfg.amp_f16 {
-                    amp_finite_steps += 1;
-                    if amp_finite_steps >= AMP_GROWTH_INTERVAL {
-                        amp_loss_scale = (amp_loss_scale * 2.0).min(AMP_MAX_LOSS_SCALE);
-                        amp_finite_steps = 0;
+                    amp_finite_steps_d += 1;
+                    if amp_finite_steps_d >= AMP_GROWTH_INTERVAL {
+                        amp_loss_scale_d = (amp_loss_scale_d * 2.0).min(AMP_MAX_LOSS_SCALE);
+                        amp_finite_steps_d = 0;
                     }
                 }
             } else {
-                amp_loss_scale = (amp_loss_scale * 0.5).max(AMP_MIN_LOSS_SCALE);
-                amp_finite_steps = 0;
+                amp_loss_scale_d = (amp_loss_scale_d * 0.5).max(AMP_MIN_LOSS_SCALE);
+                amp_finite_steps_d = 0;
                 eprintln!(
-                    "[step {step}] AMP non-finite gradient detected; skipping optimizer step (loss_scale -> {amp_loss_scale})"
+                    "[step {step}] AMP non-finite D gradient detected; skipping D step (loss_scale_d -> {amp_loss_scale_d})"
                 );
             }
+        }
 
-            (
-                sum_loss_val / (executed_micros.max(1) as f32),
-                last_log_state,
-            )
-        };
+        let n_exec = executed_micros.max(1) as f32;
+        let loss_total_val = sum_loss_val / n_exec;
+        let avg_g_adv = sum_g_adv / n_exec;
+        let avg_g_fm = sum_g_fm / n_exec;
+        let avg_d_real = sum_d_real / n_exec;
+        let avg_d_fake = sum_d_fake / n_exec;
 
         if !loss_total_val.is_finite() {
             bail!("non-finite training loss encountered at step {step}: {loss_total_val}");
@@ -852,6 +1020,7 @@ pub fn run_training<B: AutodiffBackend>(
             let loss_unmasked: f32 = loss.unmasked.into_scalar().elem();
             let loss_grad: f32 = loss.grad.into_scalar().elem();
             let loss_temporal: f32 = loss.temporal.into_scalar().elem();
+            let loss_laplacian: f32 = loss.laplacian.into_scalar().elem();
             let train_metrics = compute_depixy_metrics(
                 &rec_inner,
                 &inputs.inner(),
@@ -864,6 +1033,20 @@ pub fn run_training<B: AutodiffBackend>(
             tb_logger.log_scalar("train/loss_unmasked", f64::from(loss_unmasked), step as u64);
             tb_logger.log_scalar("train/loss_grad", f64::from(loss_grad), step as u64);
             tb_logger.log_scalar("train/loss_temporal", f64::from(loss_temporal), step as u64);
+            if cfg.loss_config.w_laplacian > 0.0 {
+                tb_logger.log_scalar(
+                    "train/loss_laplacian",
+                    f64::from(loss_laplacian),
+                    step as u64,
+                );
+            }
+            if gan_enabled {
+                tb_logger.log_scalar("train/loss_g_adv", f64::from(avg_g_adv), step as u64);
+                tb_logger.log_scalar("train/loss_g_fm", f64::from(avg_g_fm), step as u64);
+                tb_logger.log_scalar("train/loss_d", f64::from(avg_d_loss), step as u64);
+                tb_logger.log_scalar("train/d_real_mean", f64::from(avg_d_real), step as u64);
+                tb_logger.log_scalar("train/d_fake_mean", f64::from(avg_d_fake), step as u64);
+            }
             tb_logger.log_scalar(
                 "train/psnr_masked_gain",
                 f64::from(train_metrics.psnr_masked_gain),
@@ -873,10 +1056,17 @@ pub fn run_training<B: AutodiffBackend>(
             tb_logger.log_scalar("train/step_ms", step_ms, step as u64);
             tb_logger.flush_checked()?;
 
-            eprintln!(
-                "[step {step}] loss={loss_total_val:.4} (masked={loss_masked:.4} unmasked={loss_unmasked:.4} grad={loss_grad:.4} temp={loss_temporal:.4}) gain={:+.2}dB lr={lr_now:.2e} {step_ms:.1}ms",
-                train_metrics.psnr_masked_gain
-            );
+            if gan_enabled || cfg.loss_config.w_laplacian > 0.0 {
+                eprintln!(
+                    "[step {step}] loss={loss_total_val:.4} (masked={loss_masked:.4} unmasked={loss_unmasked:.4} grad={loss_grad:.4} temp={loss_temporal:.4} lap={loss_laplacian:.4} g_adv={avg_g_adv:.4} g_fm={avg_g_fm:.4} d={avg_d_loss:.4} real={avg_d_real:.3} fake={avg_d_fake:.3}) gain={:+.2}dB lr={lr_now:.2e} {step_ms:.1}ms",
+                    train_metrics.psnr_masked_gain
+                );
+            } else {
+                eprintln!(
+                    "[step {step}] loss={loss_total_val:.4} (masked={loss_masked:.4} unmasked={loss_unmasked:.4} grad={loss_grad:.4} temp={loss_temporal:.4}) gain={:+.2}dB lr={lr_now:.2e} {step_ms:.1}ms",
+                    train_metrics.psnr_masked_gain
+                );
+            }
         }
 
         let should_val = cfg.val_every > 0 && step % cfg.val_every == 0;

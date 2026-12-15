@@ -2,6 +2,7 @@
 name = "depixy-train"
 version.workspace = true
 edition.workspace = true
+default-run = "depixy-train"
 
 [features]
 default = []

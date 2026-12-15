@@ -113,6 +113,27 @@
 - **Verified inference (`infer.rs`, RTX 2080)**:
   - Overlapping temporal windows (`window_frames=5, temporal_overlap=2`) with cross-faded tails, 8-px aligned spatial tiling (`tile_size=384, tile_overlap=48`) with active-tile skipping, bilinear `process_scale`, and exact unmasked `u8` preservation (`max_unmasked_diff == 0` verified in `cpu_uncensor_video_end_to_end`).
   - CUDA smoke run on `480x360` 12-frame pixelated anime clip (`model_best.bpk`, step `4200`, `--mask-mode auto`): `total_frames=12`, `processed_frames=12`, `tiles_evaluated=16`, `13.59s`, exact `ffprobe nb_frames=12` (`h264`) and `nb_frames=22` (`aac`) preserved.
+  - Added TTY-aware stderr progress reporting (`InferConfig::show_progress`, `--no-progress`, frame ETA) and `-frames:v` bounded decoding via `VideoFrameReader::open_with_max_frames`.
 
+## 10. Stage 2 Perceptual & Higher-Resolution Fine-Tuning (Laplacian + PatchGAN)
+- **Stage 2 Architecture & Training Pipeline**:
+  - **2nd-order Laplacian edge loss**: Added `spatial_laplacian_l1` and `DepixyLossConfig::w_laplacian` in [loss.rs](crates/depixy-model/src/loss.rs) (excluded from the autodiff graph when `w_laplacian <= 0.0` so Stage 1 numerics remain identical).
+  - **Turing-WMMA-safe `PatchDiscriminator`**: Added [discriminator.rs](crates/depixy-model/src/discriminator.rs) (`stem[4->32 F32] -> s1[H/2,64] -> s2[H/4,128] -> s3[H/8,192] -> s4[H/8,256] -> head[256->1 F32]`) using `SpaceToDepthDownsample` instead of `stride=2 Conv2d` so all intermediate convolutions stay on CUDA `Cmma` Tensor Cores under AMP `F16`. Uses mask-weighted LSGAN (`0.8 * mask + 0.2` after 3x `2x2` `downsample_mask_x8`) and multi-scale L1 feature matching across `[f1..f4]`.
+  - **Warm-start & G/D scheduling**: Added `--init-weights` warm-start (`load_model_from_path`, fresh step=1 optimizer) and sequential G-then-detached-D micro-batch updates in [trainer.rs](crates/depixy-train/src/trainer.rs) + `[tasks."train:stage2"]` in [mise.toml](mise.toml) and `default-run = "depixy-train"` in [Cargo.toml](crates/depixy-train/Cargo.toml).
+- **Large `320px` Clip Cache (`out/clip-cache-320`)**:
+  - `6000` train / `128` val `.dpxc` clips (`seq_len=5`, `max_side=320`, `seed=42`, `15 GiB`, built in `17m34s`): `1057` distinct train series across all `16/16` scene buckets (`00..0f`), `57` val series across `13` buckets, `0` series overlap with `out/clip-cache-320/val` or `out/clip-cache/val`.
+- **RTX 2080 VRAM & Step Time Probe (`256x256`)**:
+  - `B=2, T=5, A=2`: hit `7972-7973 MiB / 8192 MiB` (spilled over 8 GB limit; cancelled).
+  - `B=1, T=5, A=4`: `6422 MiB` peak VRAM, `3390.3-3636.5ms/step` steady state (`211.54s` for 12 steps).
+  - `B=2, T=4, A=2` (selected): `6158 MiB / 8192 MiB` peak VRAM, `98%` GPU utilization, `2668.5-2690.1ms/step` with PatchGAN active (`1951-2052ms/step` pre-GAN).
+- **Stage 2 Training (`out/checkpoints/stage2`, `2400` steps, `lr=1.5e-4`, `w_laplacian=0.12`, `w_adv=0.015`, `w_fm=0.05`, `gan_start_step=200`, `gan_ramp_steps=250`, `disc_lr_ratio=0.5`, `1h 47m 52s`)**:
+  - Warm-started from Stage 1 `model_best.bpk` (`step=4200`), zero generator AMP overflows, `loss_scale_d >= 8192`, healthy discriminator (`d=0.0995..0.2656`).
+  - `val 0 -> 2200 (best) -> 2400` (`seq_len=4`, 8 batches, `256px`): `val_loss 0.0569 -> 0.0558 (step 2200) -> 0.0559`, `masked_pred 24.14 -> 24.27 dB` (`+2.12 -> +2.25 dB` gain), `l1_pred 0.0357 -> 0.0347`, `unmasked 41.47 -> 41.63 dB`, `tce 0.0191 -> 0.0186`.
+- **5-Frame Held-Out Comparison (`validate --checkpoint best --seq-len 5 --batch-size 2 --num-batches 8`, shared `DepixyLossConfig::default()`)**:
+  - **`out/clip-cache-320` (`256x256`)**:
+    - Stage 1 (`step=4200`): `loss=0.0499`, `masked_in=22.82 -> pred=25.01 dB (+2.19 dB)`, `unmasked=40.17 dB`, `tce=0.0208`.
+    - **Stage 2 (`step=2200`)**: `loss=0.0484`, `masked_in=22.82 -> pred=25.28 dB (+2.46 dB, +0.27 dB vs Stage 1)`, `l1_in=0.04209 -> l1_pred=0.03070 (-27.0%)`, `unmasked=40.34 dB` (`46.68 dB` vs input), `tce=0.0204`, `temporal_flicker_ratio=0.8108`.
+  - **`out/clip-cache` (`192x192`)**: Stage 2 (`step=2200`) `loss=0.0734`, `masked_in=19.22 -> pred=22.55 dB (+3.33 dB)`, `unmasked=38.00 dB`, `tce=0.0215`.
+  - Visual inspection (`val/depixy_sample` at step `2400` and `480x360` `depixy-uncensor` smoke clip): cleaner cel-shaded contours, sharper horizontal/structural line continuation across mask borders, zero checkerboard artifacts, and preserved unmasked sharpness (`nb_frames=12 h264`, `nb_frames=22 aac`).
 
 

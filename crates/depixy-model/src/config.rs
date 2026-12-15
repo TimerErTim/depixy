@@ -44,6 +44,9 @@ pub struct DepixyLossConfig {
     /// Charbonnier smoothing epsilon (`sqrt(diff^2 + eps^2)`).
     #[config(default = 1e-3)]
     pub charbonnier_eps: f32,
+    /// Weight for 2nd-order 4-neighbor Laplacian edge/detail loss inside & around masks (Stage 2).
+    #[config(default = 0.0)]
+    pub w_laplacian: f32,
 }
 
 impl Default for DepixyLossConfig {

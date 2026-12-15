@@ -12,6 +12,7 @@ pub struct DepixyLossBreakdown<B: Backend> {
     pub unmasked: Tensor<B, 1>,
     pub grad: Tensor<B, 1>,
     pub temporal: Tensor<B, 1>,
+    pub laplacian: Tensor<B, 1>,
 }
 
 /// Evaluation metrics computed on clamped predictions in `[0.0, 1.0]`.
@@ -56,6 +57,36 @@ fn spatial_grad_l1<B: Backend>(
         ((d_pred - d_targ).abs() * mask).sum() / denom
     };
     axis_grad(4, w) + axis_grad(3, h)
+}
+
+fn interior_and_neighbors<B: Backend>(t: &Tensor<B, 5>, h: usize, w: usize) -> [Tensor<B, 5>; 5] {
+    [
+        t.clone().slice_dim(3, 1..h - 1).slice_dim(4, 1..w - 1),
+        t.clone().slice_dim(3, 0..h - 2).slice_dim(4, 1..w - 1),
+        t.clone().slice_dim(3, 2..h).slice_dim(4, 1..w - 1),
+        t.clone().slice_dim(3, 1..h - 1).slice_dim(4, 0..w - 2),
+        t.clone().slice_dim(3, 1..h - 1).slice_dim(4, 2..w),
+    ]
+}
+
+fn spatial_laplacian_l1<B: Backend>(
+    pred: &Tensor<B, 5>,
+    target: &Tensor<B, 5>,
+    masks: &Tensor<B, 5>,
+    device: &B::Device,
+) -> Tensor<B, 1> {
+    let [_, _, _, h, w] = pred.dims();
+    if h < 3 || w < 3 {
+        return Tensor::<B, 1>::zeros([1], device);
+    }
+    let [pc, pu, pd, pl, pr] = interior_and_neighbors(pred, h, w);
+    let [tc, tu, td, tl, tr] = interior_and_neighbors(target, h, w);
+    let [mc, mu, md, ml, mr] = interior_and_neighbors(masks, h, w);
+    let lap_pred = pu + pd + pl + pr - pc.mul_scalar(4.0);
+    let lap_targ = tu + td + tl + tr - tc.mul_scalar(4.0);
+    let mask_lap = mc.max_pair(mu).max_pair(md).max_pair(ml).max_pair(mr);
+    let denom = mask_lap.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+    ((lap_pred - lap_targ).abs() * mask_lap).sum() / denom
 }
 
 /// - `targets`: `[B, T, 3, H, W]`
@@ -103,10 +134,19 @@ pub fn compute_depixy_loss<B: Backend>(
         Tensor::<B, 1>::zeros([1], &device)
     };
 
-    let total = masked.clone().mul_scalar(cfg.w_masked)
+    let laplacian = if cfg.w_laplacian > 0.0 {
+        spatial_laplacian_l1(raw_reconstructed, targets, masks, &device)
+    } else {
+        Tensor::<B, 1>::zeros([1], &device)
+    };
+
+    let mut total = masked.clone().mul_scalar(cfg.w_masked)
         + unmasked.clone().mul_scalar(cfg.w_unmasked)
         + grad.clone().mul_scalar(cfg.w_grad)
         + temporal.clone().mul_scalar(cfg.w_temporal);
+    if cfg.w_laplacian > 0.0 {
+        total = total + laplacian.clone().mul_scalar(cfg.w_laplacian);
+    }
 
     DepixyLossBreakdown {
         total,
@@ -114,6 +154,7 @@ pub fn compute_depixy_loss<B: Backend>(
         unmasked,
         grad,
         temporal,
+        laplacian,
     }
 }
 
