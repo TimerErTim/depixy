@@ -7,7 +7,7 @@ pub mod verify;
 pub use checkpoint::{
     CheckpointMeta, CheckpointPaths, ResumeTarget, checkpoint_paths, list_complete_checkpoints,
     load_checkpoint, load_model_for_validation, prune_old_checkpoints, resolve_checkpoint,
-    save_checkpoint, valid_model,
+    save_best_model, save_checkpoint, valid_model,
 };
 pub use trainer::{
     TrainConfig, TrainRunOutcome, ValidationSummary, clip_batch_to_tensors, compute_lr,

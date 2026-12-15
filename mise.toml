@@ -51,20 +51,20 @@ fi
 """
 
 [tasks."build"]
-description = "Build all workspace crates with CUDA support"
+description = "Build all workspace crates with CUDA support in release mode"
 dir = "{{ config_root }}"
-run = "cargo build --workspace --features depixy-train/cuda"
+run = "cargo build --release --workspace --features depixy-train/cuda"
 
 [tasks."test"]
-description = "Run fast CPU workspace tests"
+description = "Run fast CPU workspace tests in release mode"
 dir = "{{ config_root }}"
-run = "cargo test --workspace"
+run = "cargo test --release --workspace"
 
 [tasks."test:cuda"]
-description = "Run CUDA integration tests on depixy-model and depixy-train"
+description = "Run CUDA integration tests on depixy-model and depixy-train in release mode"
 depends = ["setup:cuda"]
 dir = "{{ config_root }}"
-run = "cargo test -p depixy-model -p depixy-train --features cuda -- --test-threads=1"
+run = "cargo test --release -p depixy-model -p depixy-train --features cuda -- --test-threads=1"
 
 [tasks."data:cache"]
 description = "Pre-extract clean native-filtered .dpxc clips to local disk for fast training"
@@ -83,6 +83,12 @@ depends = ["setup:cuda"]
 dir = "{{ config_root }}"
 run = "cargo run --release -p depixy-train --features cuda -- train --max-steps 120 --warmup-steps 8 --lr 3e-4 --lr-cycle-steps 600 --image-size 192 --val-every 30 --checkpoint-every 40 --tb-image-every 30"
 
+[tasks."train:quality"]
+description = "Run CUDA quality training against out/clip-cache in release mode"
+depends = ["setup:cuda"]
+dir = "{{ config_root }}"
+run = 'cargo run --release -p depixy-train --features cuda -- train --cache-dir out/clip-cache "$@"'
+
 [tasks."run:tensorboard"]
 description = "Run TensorBoard to visualize training metrics and depixelation samples"
 dir = "{{ config_root }}"
@@ -94,6 +100,6 @@ dir = "{{ config_root }}"
 run = "cargo fmt --all"
 
 [tasks."clippy:rust"]
-description = "Run Clippy lints across all targets"
+description = "Run Clippy lints across all targets in release mode"
 dir = "{{ config_root }}"
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+run = "cargo clippy --release --workspace --all-targets -- -D warnings"

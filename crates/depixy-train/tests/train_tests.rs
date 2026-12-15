@@ -133,6 +133,9 @@ fn cpu_bounded_training_checkpoint_resume_temporal_and_tensorboard() {
         tb_image_every: 8,
         keep_last_checkpoints: 2,
         seed: 77,
+        grad_accum_steps: 1,
+        val_batches: 1,
+        target_psnr_gain: None,
         model_config: model_cfg.clone(),
         loss_config: DepixyLossConfig::default(),
         use_synthetic_for_test: true,
@@ -276,19 +279,22 @@ fn cuda_training_checkpoint_resume_temporal_and_metrics() {
         checkpoint_dir: ckpt_dir.clone(),
         tb_dir: tb_dir.clone(),
         resume: None,
-        max_steps: Some(30),
+        max_steps: Some(45),
         batch_size: 2,
         seq_len: 4,
         image_size: 64,
         lr: 3e-4,
         warmup_steps: 4,
         lr_cycle_steps: None,
-        log_every: 6,
-        val_every: 30,
-        checkpoint_every: 30,
-        tb_image_every: 30,
+        log_every: 9,
+        val_every: 45,
+        checkpoint_every: 45,
+        tb_image_every: 45,
         keep_last_checkpoints: 3,
         seed: 42,
+        grad_accum_steps: 1,
+        val_batches: 1,
+        target_psnr_gain: None,
         model_config: model_cfg.clone(),
         loss_config: DepixyLossConfig::default(),
         use_synthetic_for_test: true,
@@ -297,24 +303,24 @@ fn cuda_training_checkpoint_resume_temporal_and_metrics() {
     };
 
     let run1 = run_training::<CudaAutodiff>(&cfg1, &device).expect("CUDA phase 1 training");
-    assert_eq!(run1.end_step, 30);
+    assert_eq!(run1.end_step, 45);
     let (init1, fin1) = assert_loss_decreased(&run1.step_losses).expect("CUDA loss should drop");
     assert!(fin1 < init1);
 
-    // Resume from step 30 -> 60
+    // Resume from step 45 -> 90
     let cfg2 = TrainConfig {
-        resume: Some("30".to_string()),
-        max_steps: Some(60),
-        val_every: 30,
-        checkpoint_every: 30,
-        tb_image_every: 30,
+        resume: Some("45".to_string()),
+        max_steps: Some(90),
+        val_every: 45,
+        checkpoint_every: 45,
+        tb_image_every: 45,
         ..cfg1
     };
     let run2 = run_training::<CudaAutodiff>(&cfg2, &device).expect("CUDA phase 2 resumed training");
-    assert_eq!(run2.start_step, 31);
-    assert_eq!(run2.end_step, 60);
-    assert_eq!(run2.step_losses.first().unwrap().0, 31);
-    assert_eq!(run2.step_losses.last().unwrap().0, 60);
+    assert_eq!(run2.start_step, 46);
+    assert_eq!(run2.end_step, 90);
+    assert_eq!(run2.step_losses.first().unwrap().0, 46);
+    assert_eq!(run2.step_losses.last().unwrap().0, 90);
 
     let val = run2
         .final_validation

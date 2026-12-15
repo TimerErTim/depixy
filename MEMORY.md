@@ -81,4 +81,25 @@
     - Cached (`--cache-dir`, 30 steps): **`656.1-744.6 ms/step`, mean `681.3 ms/step` (`5.09x` speedup)**, `0` AMP overflows.
     - Live video (`mise run train:smoke`, 120 steps, `3,306 train / 148 val` on `/mnt/f/Videos/Anime/HVersion`): **`649.1-860.1 ms/step`, mean `719.8 ms/step` (`4.82x` speedup)**, GPU telemetry `83% util, 35% mem util, 4421/8192 MiB VRAM, 101.85 W`, `0` AMP overflows, total wall clock `129.19 s`, `val 0 -> 120`: `loss 0.0863 -> 0.0854`, `l1_pred 0.0660 -> 0.0654`, `unmasked 37.11 -> 37.27 dB`, `tce 0.0229 -> 0.0227`, `psnr_masked_gain +0.0108 dB`.
 
+## 8. Release-Only Workflow, Cache Diversity & Quality Training (v1 -> v2.1)
+- **Release-only enforcement (`mise.toml`)**:
+  - Updated `build`, `test`, `test:cuda`, and `clippy:rust` to always use `--release`, and added `[tasks."train:quality"]` targeting `--cache-dir out/clip-cache`.
+- **Series-stratified, scene-diverse cache (`out/clip-cache`, `depixy-data`)**:
+  - Built `3.8G` local clip cache via `prepare-cache` (`attempts=6044 rejected=3424 decode_errors=144` in `7m24s`) using round-robin series + temporal-quartile sampling:
+    - `train`: `2,400` `.dpxc` clips across `1,025` distinct anime series, covering `16/16` luma/chroma scene buckets.
+    - `val`: `64` `.dpxc` clips across `51` held-out anime series (`13/16` buckets), `0` series overlap with train.
+  - `CachedClipDeck` performs per-worker Fisher-Yates epoch shuffling + 64-lookahead distinct-series and distinct-bucket selection + 50% random temporal flip, ensuring every `batch_size=4` training step mixes 4 distinct anime scenes/series.
+- **RTX 2080 VRAM & batch sweet spot (`192x192, AMP F16`)**:
+  - `B=4, T=4` reaches `7,811 / 8,192 MiB` VRAM (`1,733-1,775 ms/step`, WDDM paging).
+  - `B=4, T=3` fits cleanly without paging at `5,339 MiB` (`num_temporal_blocks=2`, `~795 ms/step`) and `5,845-5,853 MiB` (`num_temporal_blocks=4` + `H/4 dec3_attn`, `~850-900 ms/step`, `90-93%` GPU util).
+- **Architecture & stability learnings (v1 -> v2 -> v2.1)**:
+  - **Residual TSM vs in-place TSM**: Applying `temporal_shift_5d` in-place before `ResBlock2d` on all 5 scales (including full-res `H x W`) injected misaligned adjacent-frame edges into the identity skip path and failed 60-step synthetic CUDA L1 convergence (`0.0438 > 0.0435`). Placing `temporal_shift_5d` strictly inside the residual conv branch (`ResBlock2d::forward_amp_tsm` after `norm1 -> act1`) at downsampled `H/2` and `H/4` scales preserved exact current-frame skips and fixed L1 convergence.
+  - **H/4 windowed attention & hybrid loss**: Added `dec3_attn` (`SpatioTemporalWindowBlock` at `H/4`, window size `8` at `192x192`), `4` alternating Swin-shifted bottleneck blocks, `charbonnier + 0.5 * diff2` masked hybrid loss, and `spatial_grad_l1` multi-scale `0.6 * grad1 + 0.4 * grad2` seam-free (`max_pair`) gradient loss.
+  - **AMP `F16` + attention stability**: Allowing `AMP_MAX_LOSS_SCALE = 1_048_576.0` with unnormalized pre-F16 `q.matmul(k^T)` at `--lr 6e-4` triggered 6 AMP overflows and an optimizer spike at steps `839-875` (`unmasked 38.00 -> 35.11 dB`, stalling v2 around `+1.02 dB`). Adding parameter-free F32 RMS QK-Norm + symmetric `(dh)^-0.25` scaling before F16 matmul, capping `AMP_INIT_LOSS_SCALE = 32768.0` / `AMP_MAX_LOSS_SCALE = 65536.0` (interval `200`), tightening `GradientClippingConfig::Norm(0.5)`, and using `--lr 4e-4` with `--warmup-steps 150` eliminated all AMP overflows (`0` overflows across `4,200` steps).
+- **v1 vs v2.1 Training & Held-Out Quality (`out/clip-cache`, `192x192`)**:
+  - **v1** (`base_channels=32, num_temporal_blocks=2`, `lr=3e-4`, SGDR restart at 4100): best `val 3750` (`seq_len=3`, 8 batches) `loss=0.0785`, `masked_in=18.82 -> masked_pred=20.42 dB (+1.60 dB)`, `l1_masked_pred=0.0601 (-19.8%)`, `unmasked=39.07 dB`, `tce=0.0195` (`val 5000` dropped to `+1.55 dB`, `temporal_flicker_ratio=3.807`).
+  - **v2.1** (`num_temporal_blocks=4`, `dec3_attn`, Residual TSM, RMS QK-Norm, `lr=4e-4`, single cosine decay, early-stopped cleanly at step `4200` after 2 consecutive validations >= `+2.20 dB`):
+    - `val 0 -> 4200` (`seq_len=3`, 8 batches): `loss 0.1058 -> 0.0782`, `masked_in=18.82 -> masked_pred=21.08 dB` (**`+2.26 dB`**, beating v1 peak by `+0.66 dB`), `l1_in=0.0749 -> l1_pred=0.0549` (**`-26.7%`**), `unmasked=39.38 dB`, `tce=0.0146` (`-25.9%` vs init).
+    - **5-frame held-out validation** (`validate --checkpoint best --num-batches 16 --batch-size 2 --seq-len 5 --image-size 192` on `checkpoint_step=4200`): `loss_total=0.07135`, `psnr_masked_input=19.83 dB -> psnr_masked_pred=22.50 dB` (**`+2.67 dB` gain**), `l1_masked_input=0.06607 -> l1_masked_pred=0.04715` (**`-28.65%`**), `psnr_unmasked_pred=38.24 dB` (`psnr_unmasked_vs_input=44.54 dB`), `temporal_consistency_error=0.0212`, `temporal_flicker_ratio=1.0183` (down from `3.807` in v1).
+
 

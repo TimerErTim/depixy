@@ -1,10 +1,11 @@
 use crate::DataError;
-use crate::discovery::VideoIndex;
+use crate::discovery::{VideoIndex, series_group_id};
 use crate::mosaic_detect::{MosaicFilterConfig, is_clip_clean};
 use crate::video::{RgbFrame, decode_clip_native, probe_video, sample_clip_start_sec};
 use image::RgbImage;
 use image::imageops::{FilterType, resize};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -189,6 +190,114 @@ pub fn read_cached_clip(path: &Path) -> Result<Vec<RgbFrame>, DataError> {
     Ok(frames)
 }
 
+/// Compute a compact 4-bit scene bucket (`0..16`) combining 2-bit luma quartile and
+/// 2-bit dominant chroma class (`0=neutral, 1=warm/red, 2=green/yellow, 3=cool/blue`).
+pub fn compute_scene_bucket(frame: &RgbFrame) -> u8 {
+    let total_px = (frame.width as usize).saturating_mul(frame.height as usize);
+    if total_px == 0 || frame.data.len() < total_px * 3 {
+        return 0;
+    }
+
+    let step = (total_px / 512).max(1);
+    let mut sum_y = 0.0f64;
+    let mut sum_r = 0.0f64;
+    let mut sum_g = 0.0f64;
+    let mut sum_b = 0.0f64;
+    let mut count = 0usize;
+
+    let mut idx = 0usize;
+    while idx < total_px {
+        let off = idx * 3;
+        let r = f64::from(frame.data[off]) / 255.0;
+        let g = f64::from(frame.data[off + 1]) / 255.0;
+        let b = f64::from(frame.data[off + 2]) / 255.0;
+        sum_y += 0.299 * r + 0.587 * g + 0.114 * b;
+        sum_r += r;
+        sum_g += g;
+        sum_b += b;
+        count += 1;
+        idx += step;
+    }
+
+    let nf = (count.max(1)) as f64;
+    let mean_y = sum_y / nf;
+    let mr = sum_r / nf;
+    let mg = sum_g / nf;
+    let mb = sum_b / nf;
+
+    let luma_q: u8 = if mean_y < 0.25 {
+        0
+    } else if mean_y < 0.45 {
+        1
+    } else if mean_y < 0.65 {
+        2
+    } else {
+        3
+    };
+
+    let c_max = mr.max(mg).max(mb);
+    let c_min = mr.min(mg).min(mb);
+    let color_cls: u8 = if (c_max - c_min) < 0.05 {
+        0
+    } else if mr >= mg && mr >= mb {
+        1
+    } else if mg >= mr && mg >= mb {
+        2
+    } else {
+        3
+    };
+
+    (luma_q << 2) | color_cls
+}
+
+/// Parse `(series_id, scene_bucket)` encoded in `.dpxc` filenames (`clip_{slot}_g{series}_b{bucket}.dpxc`).
+pub fn parse_clip_scene_meta(path: &Path) -> Option<(u32, u8)> {
+    let stem = path.file_stem()?.to_str()?;
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let g_part = parts[parts.len() - 2].strip_prefix('g')?;
+    let b_part = parts[parts.len() - 1].strip_prefix('b')?;
+    if g_part.len() != 8 || b_part.len() != 2 {
+        return None;
+    }
+    let series_id = u32::from_str_radix(g_part, 16).ok()?;
+    let scene_bucket = u8::from_str_radix(b_part, 16).ok()?;
+    Some((series_id, scene_bucket & 0x0f))
+}
+
+fn shuffle_slice<T>(slice: &mut [T], rng: &mut StdRng) {
+    for i in (1..slice.len()).rev() {
+        let j = rng.random_range(0..=i);
+        slice.swap(i, j);
+    }
+}
+
+fn sample_clip_start_in_bin(
+    duration_sec: f64,
+    clip_dur: f64,
+    temporal_bin: usize,
+    rng: &mut StdRng,
+) -> f64 {
+    if !duration_sec.is_finite() || duration_sec <= clip_dur + 0.1 {
+        return 0.0;
+    }
+    if duration_sec <= 30.0 {
+        return sample_clip_start_sec(duration_sec, clip_dur, rng);
+    }
+    let lo_frac = 0.08 + 0.20 * ((temporal_bin % 4) as f64);
+    let hi_frac = (lo_frac + 0.20).min(0.88);
+    let max_start = (duration_sec - clip_dur).max(0.0);
+    let lo = (duration_sec * lo_frac).min(max_start);
+    let hi = (duration_sec * hi_frac).min(max_start);
+    if hi > lo + 1e-3 {
+        rng.random_range(lo..=hi)
+    } else {
+        lo
+    }
+}
+
 /// Downscale frames preserving aspect ratio so the shortest side does not exceed `target_short_side`.
 pub fn downscale_frames_short_side(
     frames: &[RgbFrame],
@@ -259,6 +368,7 @@ pub fn build_clip_cache(
     let mut total_decode_errors = 0usize;
 
     let train_written = fill_cache_split(
+        "train",
         &index.train_videos,
         &train_dir,
         num_train,
@@ -278,6 +388,7 @@ pub fn build_clip_cache(
         &index.train_videos
     };
     let val_written = fill_cache_split(
+        "val",
         val_pool,
         &val_dir,
         num_val,
@@ -303,6 +414,7 @@ pub fn build_clip_cache(
 
 #[allow(clippy::too_many_arguments)]
 fn fill_cache_split(
+    split_name: &str,
     videos: &[PathBuf],
     split_dir: &Path,
     target_count: usize,
@@ -329,8 +441,30 @@ fn fill_cache_split(
         return Ok(existing);
     }
 
-    let workers = num_workers.max(1).min(target_count);
+    // Group episodes by anime series and shuffle series order + episodes within each series
+    // so round-robin passes sample every distinct series across fragmented temporal quartiles.
+    let mut series_map: BTreeMap<u32, Vec<PathBuf>> = BTreeMap::new();
+    for path in videos {
+        series_map
+            .entry(series_group_id(path))
+            .or_default()
+            .push(path.clone());
+    }
+    let mut shuffle_rng = StdRng::seed_from_u64(seed ^ 0x7365_7269_6573_0001);
+    let mut series_buckets: Vec<(u32, Vec<PathBuf>)> = series_map.into_iter().collect();
+    for (_, eps) in &mut series_buckets {
+        shuffle_slice(eps, &mut shuffle_rng);
+    }
+    shuffle_slice(&mut series_buckets, &mut shuffle_rng);
+    let series_buckets = Arc::new(series_buckets);
+    let num_series = series_buckets.len().max(1);
+
+    let workers = num_workers
+        .max(1)
+        .min(target_count.saturating_sub(existing));
     let next_slot = Arc::new(AtomicUsize::new(existing));
+    let written_count = Arc::new(AtomicUsize::new(existing));
+    let schedule_cursor = Arc::new(AtomicUsize::new(existing));
     let attempts = Arc::new(AtomicUsize::new(0));
     let rejected = Arc::new(AtomicUsize::new(0));
     let decode_errors = Arc::new(AtomicUsize::new(0));
@@ -339,20 +473,23 @@ fn fill_cache_split(
         .saturating_mul(24)
         .max(32);
 
-    let videos = Arc::new(videos.to_vec());
     let split_dir = Arc::new(split_dir.to_path_buf());
     let mosaic_cfg = Arc::new(mosaic_cfg.clone());
+    let split_name_arc = Arc::new(split_name.to_string());
 
     let mut handles = Vec::with_capacity(workers);
     for wid in 0..workers {
         let next_slot = Arc::clone(&next_slot);
+        let written_count = Arc::clone(&written_count);
+        let schedule_cursor = Arc::clone(&schedule_cursor);
         let attempts = Arc::clone(&attempts);
         let rejected = Arc::clone(&rejected);
         let decode_errors = Arc::clone(&decode_errors);
         let stop = Arc::clone(&stop);
-        let videos = Arc::clone(&videos);
+        let series_buckets = Arc::clone(&series_buckets);
         let split_dir = Arc::clone(&split_dir);
         let mosaic_cfg = Arc::clone(&mosaic_cfg);
+        let split_label = Arc::clone(&split_name_arc);
 
         let h = thread::Builder::new()
             .name(format!("depixy-cache-{wid}"))
@@ -365,39 +502,78 @@ fn fill_cache_split(
                     if next_slot.load(Ordering::Relaxed) >= target_count {
                         break;
                     }
-                    let cur_attempt = attempts.fetch_add(1, Ordering::Relaxed);
-                    if cur_attempt >= max_total_attempts {
-                        stop.store(true, Ordering::Relaxed);
+                    let turn = schedule_cursor.fetch_add(1, Ordering::Relaxed);
+                    let series_idx = turn % num_series;
+                    let pass = turn / num_series;
+                    let (series_id, eps) = &series_buckets[series_idx];
+                    let path = &eps[pass % eps.len()];
+                    let temporal_bin = ((pass / eps.len()) + (*series_id as usize)) % 4;
+
+                    let Ok(meta) = probe_video(path) else {
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                        decode_errors.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+
+                    let clip_dur = (seq_len as f64) / meta.fps.max(1.0);
+                    let mut chosen: Option<Vec<RgbFrame>> = None;
+                    for _local_try in 0..3 {
+                        if stop.load(Ordering::Relaxed)
+                            || next_slot.load(Ordering::Relaxed) >= target_count
+                        {
+                            break;
+                        }
+                        let cur_attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                        if cur_attempt >= max_total_attempts {
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+
+                        let start_sec = sample_clip_start_in_bin(
+                            meta.duration_sec,
+                            clip_dur,
+                            temporal_bin,
+                            &mut rng,
+                        );
+                        let Ok(native) = decode_clip_native(path, start_sec, seq_len) else {
+                            decode_errors.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+
+                        // CRITICAL: detect mosaic on native decoded frames before downscaling
+                        let (clean, _) = is_clip_clean(&native, &mosaic_cfg);
+                        if !clean {
+                            rejected.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        chosen = Some(native);
                         break;
                     }
 
-                    let vid_idx = rng.random_range(0..videos.len());
-                    let path = &videos[vid_idx];
-                    let Ok(meta) = probe_video(path) else {
-                        decode_errors.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    };
-                    let clip_dur = (seq_len as f64) / meta.fps.max(1.0);
-                    let start_sec = sample_clip_start_sec(meta.duration_sec, clip_dur, &mut rng);
-                    let Ok(native) = decode_clip_native(path, start_sec, seq_len) else {
-                        decode_errors.fetch_add(1, Ordering::Relaxed);
+                    let Some(native) = chosen else {
                         continue;
                     };
 
-                    // CRITICAL: detect mosaic on native decoded frames before downscaling
-                    let (clean, _) = is_clip_clean(&native, &mosaic_cfg);
-                    if !clean {
-                        rejected.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-
+                    let scene_bucket = compute_scene_bucket(&native[native.len() / 2]);
                     let scaled = downscale_frames_short_side(&native, max_side)?;
                     let slot = next_slot.fetch_add(1, Ordering::AcqRel);
                     if slot >= target_count {
                         break;
                     }
-                    let out_path = split_dir.join(format!("clip_{slot:06}.dpxc"));
+                    let out_path = split_dir.join(format!(
+                        "clip_{slot:06}_g{series_id:08x}_b{scene_bucket:02x}.dpxc"
+                    ));
                     write_cached_clip(&out_path, &scaled)?;
+                    let done = written_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if done.is_multiple_of(100) || done == target_count {
+                        eprintln!(
+                            "[depixy-cache] {}: {done}/{target_count} written (attempts={}, rejected={}, err={})",
+                            split_label,
+                            attempts.load(Ordering::Relaxed),
+                            rejected.load(Ordering::Relaxed),
+                            decode_errors.load(Ordering::Relaxed)
+                        );
+                    }
                 }
                 Ok(())
             })

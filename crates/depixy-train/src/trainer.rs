@@ -12,7 +12,7 @@ use burn::tensor::{ElementConversion, Tensor, TensorData};
 use chrono::Utc;
 use depixy_data::{
     ClipBatchData, ClipBatchLoader, ClipCacheIndex, DataLoaderConfig, VideoIndex,
-    build_fixed_cached_val_batch, build_fixed_synthetic_val_batch, build_fixed_val_batch,
+    build_fixed_cached_val_batches, build_fixed_synthetic_val_batches, build_fixed_val_batches,
     resolve_dataset_dir,
 };
 use depixy_model::{
@@ -22,11 +22,11 @@ use depixy_model::{
 use serde::{Deserialize, Serialize};
 use tensorboard_logger::{RgbImage, TensorBoardLogger, build_depixy_comparison_grid};
 
-use crate::checkpoint::{ResumeTarget, load_checkpoint, save_checkpoint};
+use crate::checkpoint::{ResumeTarget, load_checkpoint, save_best_model, save_checkpoint};
 
 const MAX_RECORDED_LOSS_HISTORY: usize = 10_000;
-const AMP_INIT_LOSS_SCALE: f32 = 4096.0;
-const AMP_MAX_LOSS_SCALE: f32 = 16384.0;
+const AMP_INIT_LOSS_SCALE: f32 = 32768.0;
+const AMP_MAX_LOSS_SCALE: f32 = 65536.0;
 const AMP_MIN_LOSS_SCALE: f32 = 1.0;
 const AMP_GROWTH_INTERVAL: usize = 200;
 
@@ -73,6 +73,60 @@ fn unscale_and_check_gradients<B: AutodiffBackend>(
     val.is_finite()
 }
 
+struct GradAccumVisitor<'a, B: Backend> {
+    accum: &'a mut GradientsParams,
+    micro: &'a mut GradientsParams,
+    factor: f32,
+    finite_probe: Option<Tensor<B, 1>>,
+}
+
+impl<B: AutodiffBackend> ModuleVisitor<B> for GradAccumVisitor<'_, B::InnerBackend> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+        let Some(g_micro) = self.micro.remove::<B::InnerBackend, D>(param.id) else {
+            return;
+        };
+        let scaled_micro = g_micro.mul_scalar(self.factor);
+        let grad_sum = scaled_micro.clone().sum();
+        self.finite_probe = Some(match self.finite_probe.take() {
+            Some(acc) => acc + grad_sum,
+            None => grad_sum,
+        });
+        let combined = match self.accum.remove::<B::InnerBackend, D>(param.id) {
+            Some(prev) => prev + scaled_micro,
+            None => scaled_micro,
+        };
+        self.accum
+            .register::<B::InnerBackend, D>(param.id, combined);
+    }
+}
+
+fn accumulate_gradients<B: AutodiffBackend>(
+    accum: &mut GradientsParams,
+    micro: &mut GradientsParams,
+    model: &DepixyNet<B>,
+    factor: f32,
+) -> bool {
+    let finite_probe = {
+        let mut visitor = GradAccumVisitor::<B::InnerBackend> {
+            accum,
+            micro,
+            factor,
+            finite_probe: None,
+        };
+        model.visit(&mut visitor);
+        visitor.finite_probe
+    };
+    let Some(probe) = finite_probe else {
+        return true;
+    };
+    let val: f32 = probe.into_scalar().elem();
+    val.is_finite()
+}
+
+fn default_one() -> usize {
+    1
+}
+
 /// Training configuration matching the `train` CLI contract.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrainConfig {
@@ -97,6 +151,12 @@ pub struct TrainConfig {
     pub tb_image_every: usize,
     pub keep_last_checkpoints: usize,
     pub seed: u64,
+    #[serde(default = "default_one")]
+    pub grad_accum_steps: usize,
+    #[serde(default = "default_one")]
+    pub val_batches: usize,
+    #[serde(default)]
+    pub target_psnr_gain: Option<f32>,
     pub model_config: DepixyModelConfig,
     pub loss_config: DepixyLossConfig,
     /// Strictly internal toggle for unit/integration tests without real video files.
@@ -131,6 +191,9 @@ impl Default for TrainConfig {
             tb_image_every: 100,
             keep_last_checkpoints: 5,
             seed: 42,
+            grad_accum_steps: 1,
+            val_batches: 1,
+            target_psnr_gain: None,
             model_config: DepixyModelConfig::default(),
             loss_config: DepixyLossConfig::default(),
             use_synthetic_for_test: false,
@@ -337,12 +400,12 @@ fn validate_train_config(cfg: &TrainConfig) -> Result<()> {
     Ok(())
 }
 
-/// Evaluate a non-autodiff model on a single validation batch and optionally log TensorBoard
+/// Evaluate a non-autodiff model across `val_batches` and optionally log TensorBoard
 /// comparison images and scalar metrics.
 #[allow(clippy::too_many_arguments)]
 fn run_validation_eval<B: Backend>(
     model: &DepixyNet<B>,
-    val_batch: &ClipBatchData,
+    val_batches: &[ClipBatchData],
     loss_cfg: &DepixyLossConfig,
     device: &B::Device,
     step: usize,
@@ -350,14 +413,69 @@ fn run_validation_eval<B: Backend>(
     log_image: bool,
     tb_logger: &mut TensorBoardLogger,
 ) -> Result<(f64, DepixyMetrics)> {
-    let (inputs, targets, masks) = clip_batch_to_tensors::<B>(val_batch, device);
-    let out = model.forward(inputs.clone(), masks.clone());
-    let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, loss_cfg);
-    let loss_total: f32 = loss.total.into_scalar().elem();
-    let metrics = compute_depixy_metrics(&out.reconstructed, &inputs, &targets, &masks);
+    let nf = val_batches.len().max(1) as f32;
+    let mut sum_loss = 0.0f64;
+    let mut sum_psnr_pred = 0.0f32;
+    let mut sum_psnr_in = 0.0f32;
+    let mut sum_psnr_unmasked = 0.0f32;
+    let mut sum_psnr_unmasked_in = 0.0f32;
+    let mut sum_l1_pred = 0.0f32;
+    let mut sum_l1_in = 0.0f32;
+    let mut sum_tce = 0.0f32;
+    let mut sum_flicker = 0.0f32;
+
+    for (batch_idx, val_batch) in val_batches.iter().enumerate() {
+        let (inputs, targets, masks) = clip_batch_to_tensors::<B>(val_batch, device);
+        let out = model.forward(inputs.clone(), masks.clone());
+        let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, loss_cfg);
+        let loss_total: f32 = loss.total.into_scalar().elem();
+        let m = compute_depixy_metrics(&out.reconstructed, &inputs, &targets, &masks);
+
+        sum_loss += f64::from(loss_total);
+        sum_psnr_pred += m.psnr_masked_pred;
+        sum_psnr_in += m.psnr_masked_input;
+        sum_psnr_unmasked += m.psnr_unmasked_pred;
+        sum_psnr_unmasked_in += m.psnr_unmasked_vs_input;
+        sum_l1_pred += m.l1_masked_pred;
+        sum_l1_in += m.l1_masked_input;
+        sum_tce += m.temporal_consistency_error;
+        sum_flicker += m.temporal_flicker_ratio;
+
+        if log_image && batch_idx < 2 {
+            let in_imgs = tensor_5d_to_rgb_frames(&inputs, 0)?;
+            let tgt_imgs = tensor_5d_to_rgb_frames(&targets, 0)?;
+            let pred_imgs = tensor_5d_to_rgb_frames(&out.reconstructed, 0)?;
+            let mask_frames = mask_5d_to_frames(&masks, 0)?;
+            let grid =
+                build_depixy_comparison_grid(&in_imgs, &tgt_imgs, &pred_imgs, Some(&mask_frames));
+            let tag = if batch_idx == 0 {
+                "val/depixy_sample"
+            } else {
+                "val/depixy_sample_2"
+            };
+            tb_logger
+                .log_rgb_image(tag, &grid, step as u64)
+                .context("failed to log TensorBoard comparison grid")?;
+        }
+    }
+
+    let psnr_masked_pred = sum_psnr_pred / nf;
+    let psnr_masked_input = sum_psnr_in / nf;
+    let metrics = DepixyMetrics {
+        psnr_masked_pred,
+        psnr_masked_input,
+        psnr_masked_gain: psnr_masked_pred - psnr_masked_input,
+        psnr_unmasked_pred: sum_psnr_unmasked / nf,
+        psnr_unmasked_vs_input: sum_psnr_unmasked_in / nf,
+        l1_masked_pred: sum_l1_pred / nf,
+        l1_masked_input: sum_l1_in / nf,
+        temporal_consistency_error: sum_tce / nf,
+        temporal_flicker_ratio: sum_flicker / nf,
+    };
+    let avg_loss = sum_loss / f64::from(nf);
 
     if log_scalars {
-        tb_logger.log_scalar("val/loss_total", f64::from(loss_total), step as u64);
+        tb_logger.log_scalar("val/loss_total", avg_loss, step as u64);
         tb_logger.log_scalar(
             "val/psnr_masked_pred",
             f64::from(metrics.psnr_masked_pred),
@@ -400,20 +518,8 @@ fn run_validation_eval<B: Backend>(
         );
     }
 
-    if log_image {
-        let in_imgs = tensor_5d_to_rgb_frames(&inputs, 0)?;
-        let tgt_imgs = tensor_5d_to_rgb_frames(&targets, 0)?;
-        let pred_imgs = tensor_5d_to_rgb_frames(&out.reconstructed, 0)?;
-        let mask_frames = mask_5d_to_frames(&masks, 0)?;
-        let grid =
-            build_depixy_comparison_grid(&in_imgs, &tgt_imgs, &pred_imgs, Some(&mask_frames));
-        tb_logger
-            .log_rgb_image("val/depixy_sample", &grid, step as u64)
-            .context("failed to log TensorBoard comparison grid")?;
-    }
-
     tb_logger.flush_checked()?;
-    Ok((f64::from(loss_total), metrics))
+    Ok((avg_loss, metrics))
 }
 
 /// Execute the custom infinite or bounded training loop on `B: AutodiffBackend`.
@@ -427,7 +533,7 @@ pub fn run_training<B: AutodiffBackend>(
     let optim_cfg = AdamWConfig::new()
         .with_epsilon(1e-8)
         .with_weight_decay(1e-4)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)));
+        .with_grad_clipping(Some(GradientClippingConfig::Norm(0.5)));
 
     let mut optimizer = optim_cfg.init::<B, DepixyNet<B>>();
     let (mut model, model_cfg, start_step, mut best_val_loss, run_id) = if let Some(resume_str) =
@@ -482,10 +588,12 @@ pub fn run_training<B: AutodiffBackend>(
     let mut train_loader_cfg = val_loader_cfg.clone();
     train_loader_cfg.seed = train_seed;
 
-    let (val_batch, train_loader) = if cfg.use_synthetic_for_test {
-        let val_batch = build_fixed_synthetic_val_batch(&val_loader_cfg, val_seed)?;
+    let val_num_batches = cfg.val_batches.max(1);
+    let (val_batches, train_loader) = if cfg.use_synthetic_for_test {
+        let val_batches =
+            build_fixed_synthetic_val_batches(&val_loader_cfg, val_num_batches, val_seed)?;
         let loader = ClipBatchLoader::new_synthetic(train_loader_cfg)?;
-        (val_batch, loader)
+        (val_batches, loader)
     } else if let Some(cache_dir) = &cfg.cache_dir {
         let cache_idx = ClipCacheIndex::scan(cache_dir)
             .context("failed to scan pre-extracted .dpxc clip cache")?;
@@ -500,11 +608,12 @@ pub fn run_training<B: AutodiffBackend>(
         } else {
             &cache_idx.train_clips
         };
-        let val_batch = build_fixed_cached_val_batch(val_pool, &val_loader_cfg, val_seed)
-            .context("failed to build fixed validation batch from clip cache")?;
+        let val_batches =
+            build_fixed_cached_val_batches(val_pool, &val_loader_cfg, val_num_batches, val_seed)
+                .context("failed to build fixed validation batches from clip cache")?;
         let loader = ClipBatchLoader::new_cached(cache_idx.train_clips, train_loader_cfg)
             .context("failed to start cached ClipBatchLoader")?;
-        (val_batch, loader)
+        (val_batches, loader)
     } else {
         // Production path: hard error if no real dataset is found (never fall back to synthetic).
         let dataset_dir = resolve_dataset_dir(cfg.data_dir.as_deref())
@@ -518,11 +627,12 @@ pub fn run_training<B: AutodiffBackend>(
             index.train_videos.len(),
             index.val_videos.len()
         );
-        let val_batch = build_fixed_val_batch(&index, &val_loader_cfg, val_seed)
-            .context("failed to build fixed validation batch from val_videos")?;
+        let val_batches =
+            build_fixed_val_batches(&index, &val_loader_cfg, val_num_batches, val_seed)
+                .context("failed to build fixed validation batches from val_videos")?;
         let loader = ClipBatchLoader::new(index.train_videos, train_loader_cfg)
             .context("failed to start real video ClipBatchLoader")?;
-        (val_batch, loader)
+        (val_batches, loader)
     };
 
     fs::create_dir_all(&cfg.tb_dir)?;
@@ -543,7 +653,7 @@ pub fn run_training<B: AutodiffBackend>(
         let valid_model = model.valid();
         let (val_loss, val_metrics) = run_validation_eval(
             &valid_model,
-            &val_batch,
+            &val_batches,
             &cfg.loss_config,
             device,
             0,
@@ -551,9 +661,19 @@ pub fn run_training<B: AutodiffBackend>(
             cfg.tb_image_every > 0,
             &mut tb_logger,
         )?;
-        best_val_loss = best_val_loss.min(val_loss);
+        best_val_loss = val_loss;
+        save_best_model(
+            &cfg.checkpoint_dir,
+            0,
+            &run_id,
+            best_val_loss,
+            cfg.seed,
+            &model_cfg,
+            &model,
+        )?;
         eprintln!(
-            "[val 0] loss={val_loss:.4} masked_in={:.2}dB masked_pred={:.2}dB (gain={:+.2}dB) l1_in={:.4} l1_pred={:.4} unmasked={:.2}dB tce={:.4}",
+            "[val 0] ({} batches) loss={val_loss:.4} masked_in={:.2}dB masked_pred={:.2}dB (gain={:+.2}dB) l1_in={:.4} l1_pred={:.4} unmasked={:.2}dB tce={:.4}",
+            val_batches.len(),
             val_metrics.psnr_masked_input,
             val_metrics.psnr_masked_pred,
             val_metrics.psnr_masked_gain,
@@ -564,7 +684,7 @@ pub fn run_training<B: AutodiffBackend>(
         );
         last_val_summary = Some(ValidationSummary::from_metrics(
             Some(0),
-            1,
+            val_batches.len(),
             val_loss,
             &val_metrics,
         ));
@@ -585,8 +705,11 @@ pub fn run_training<B: AutodiffBackend>(
         });
     }
 
+    let accum_steps = cfg.grad_accum_steps.max(1);
     let mut amp_loss_scale = AMP_INIT_LOSS_SCALE;
     let mut amp_finite_steps: usize = 0;
+    let mut consecutive_target_hits: usize = 0;
+    let mut stopped_on_target = false;
 
     let mut step = start_step;
     loop {
@@ -597,28 +720,107 @@ pub fn run_training<B: AutodiffBackend>(
         }
 
         let step_start = Instant::now();
-        let batch = train_loader
-            .next_batch()
-            .with_context(|| format!("data loader failed at step {step}"))?;
-        let (inputs, targets, masks) = clip_batch_to_tensors::<B>(&batch, device);
-
-        let out = model.forward(inputs.clone(), masks.clone());
-        let loss = compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &cfg.loss_config);
-
-        // Defer scalar readback until after backward + optimizer.step so GPU kernels pipeline without stalling
-        let loss_total_tensor = loss.total.clone().inner();
         let lr_now = compute_lr(step, cfg);
-        if cfg.amp_f16 {
-            let grads = loss.total.mul_scalar(amp_loss_scale).backward();
-            let mut grad_params = GradientsParams::from_grads(grads, &model);
-            let grads_finite =
-                unscale_and_check_gradients(&mut grad_params, &model, 1.0 / amp_loss_scale);
-            if grads_finite {
-                model = optimizer.step(lr_now, model, grad_params);
-                amp_finite_steps += 1;
-                if amp_finite_steps >= AMP_GROWTH_INTERVAL {
-                    amp_loss_scale = (amp_loss_scale * 2.0).min(AMP_MAX_LOSS_SCALE);
+        let should_log = cfg.log_every > 0 && (step % cfg.log_every == 0 || step == start_step);
+
+        let (loss_total_val, last_log_state) = if accum_steps == 1 {
+            let batch = train_loader
+                .next_batch()
+                .with_context(|| format!("data loader failed at step {step}"))?;
+            let (inputs, targets, masks) = clip_batch_to_tensors::<B>(&batch, device);
+
+            let out = model.forward(inputs.clone(), masks.clone());
+            let loss =
+                compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &cfg.loss_config);
+            let loss_total_tensor = loss.total.clone().inner();
+
+            if cfg.amp_f16 {
+                let grads = loss.total.clone().mul_scalar(amp_loss_scale).backward();
+                let mut grad_params = GradientsParams::from_grads(grads, &model);
+                let grads_finite =
+                    unscale_and_check_gradients(&mut grad_params, &model, 1.0 / amp_loss_scale);
+                if grads_finite {
+                    model = optimizer.step(lr_now, model, grad_params);
+                    amp_finite_steps += 1;
+                    if amp_finite_steps >= AMP_GROWTH_INTERVAL {
+                        amp_loss_scale = (amp_loss_scale * 2.0).min(AMP_MAX_LOSS_SCALE);
+                        amp_finite_steps = 0;
+                    }
+                } else {
+                    amp_loss_scale = (amp_loss_scale * 0.5).max(AMP_MIN_LOSS_SCALE);
                     amp_finite_steps = 0;
+                    eprintln!(
+                        "[step {step}] AMP non-finite gradient detected; skipping optimizer step (loss_scale -> {amp_loss_scale})"
+                    );
+                }
+            } else {
+                let grads = loss.total.clone().backward();
+                let grad_params = GradientsParams::from_grads(grads, &model);
+                model = optimizer.step(lr_now, model, grad_params);
+            }
+
+            let loss_val: f32 = loss_total_tensor.into_scalar().elem();
+            let log_state = if should_log {
+                Some((loss, out.reconstructed.inner(), inputs, targets, masks))
+            } else {
+                None
+            };
+            (loss_val, log_state)
+        } else {
+            let mut accum_grads = GradientsParams::new();
+            let mut all_finite = true;
+            let mut sum_loss_val = 0.0f32;
+            let mut executed_micros = 0usize;
+            let mut last_log_state = None;
+
+            for micro_idx in 0..accum_steps {
+                let batch = train_loader
+                    .next_batch()
+                    .with_context(|| format!("data loader failed at step {step}.{micro_idx}"))?;
+                let (inputs, targets, masks) = clip_batch_to_tensors::<B>(&batch, device);
+                let out = model.forward(inputs.clone(), masks.clone());
+                let loss =
+                    compute_depixy_loss(&out.raw_reconstructed, &targets, &masks, &cfg.loss_config);
+                let loss_total_tensor = loss.total.clone().inner();
+
+                if cfg.amp_f16 {
+                    let grads = loss.total.clone().mul_scalar(amp_loss_scale).backward();
+                    let mut micro_grads = GradientsParams::from_grads(grads, &model);
+                    let factor = 1.0 / (amp_loss_scale * accum_steps as f32);
+                    let micro_finite =
+                        accumulate_gradients(&mut accum_grads, &mut micro_grads, &model, factor);
+                    let micro_loss: f32 = loss_total_tensor.into_scalar().elem();
+                    sum_loss_val += micro_loss;
+                    executed_micros += 1;
+                    if !micro_finite {
+                        all_finite = false;
+                        break;
+                    }
+                } else {
+                    let grads = loss.total.clone().backward();
+                    let mut micro_grads = GradientsParams::from_grads(grads, &model);
+                    let factor = 1.0 / (accum_steps as f32);
+                    let _ =
+                        accumulate_gradients(&mut accum_grads, &mut micro_grads, &model, factor);
+                    let micro_loss: f32 = loss_total_tensor.into_scalar().elem();
+                    sum_loss_val += micro_loss;
+                    executed_micros += 1;
+                }
+
+                if should_log && micro_idx + 1 == accum_steps {
+                    last_log_state =
+                        Some((loss, out.reconstructed.inner(), inputs, targets, masks));
+                }
+            }
+
+            if !cfg.amp_f16 || all_finite {
+                model = optimizer.step(lr_now, model, accum_grads);
+                if cfg.amp_f16 {
+                    amp_finite_steps += 1;
+                    if amp_finite_steps >= AMP_GROWTH_INTERVAL {
+                        amp_loss_scale = (amp_loss_scale * 2.0).min(AMP_MAX_LOSS_SCALE);
+                        amp_finite_steps = 0;
+                    }
                 }
             } else {
                 amp_loss_scale = (amp_loss_scale * 0.5).max(AMP_MIN_LOSS_SCALE);
@@ -627,12 +829,13 @@ pub fn run_training<B: AutodiffBackend>(
                     "[step {step}] AMP non-finite gradient detected; skipping optimizer step (loss_scale -> {amp_loss_scale})"
                 );
             }
-        } else {
-            let grads = loss.total.backward();
-            let grad_params = GradientsParams::from_grads(grads, &model);
-            model = optimizer.step(lr_now, model, grad_params);
-        }
-        let loss_total_val: f32 = loss_total_tensor.into_scalar().elem();
+
+            (
+                sum_loss_val / (executed_micros.max(1) as f32),
+                last_log_state,
+            )
+        };
+
         if !loss_total_val.is_finite() {
             bail!("non-finite training loss encountered at step {step}: {loss_total_val}");
         }
@@ -644,14 +847,13 @@ pub fn run_training<B: AutodiffBackend>(
         loss_ring.push_back((step, f64::from(loss_total_val)));
         last_completed_step = step;
 
-        let should_log = cfg.log_every > 0 && (step % cfg.log_every == 0 || step == start_step);
-        if should_log {
+        if let Some((loss, rec_inner, inputs, targets, masks)) = last_log_state {
             let loss_masked: f32 = loss.masked.into_scalar().elem();
             let loss_unmasked: f32 = loss.unmasked.into_scalar().elem();
             let loss_grad: f32 = loss.grad.into_scalar().elem();
             let loss_temporal: f32 = loss.temporal.into_scalar().elem();
             let train_metrics = compute_depixy_metrics(
-                &out.reconstructed.inner(),
+                &rec_inner,
                 &inputs.inner(),
                 &targets.inner(),
                 &masks.inner(),
@@ -683,7 +885,7 @@ pub fn run_training<B: AutodiffBackend>(
             let valid_model = model.valid();
             let (val_loss, val_metrics) = run_validation_eval(
                 &valid_model,
-                &val_batch,
+                &val_batches,
                 &cfg.loss_config,
                 device,
                 step,
@@ -692,15 +894,30 @@ pub fn run_training<B: AutodiffBackend>(
                 &mut tb_logger,
             )?;
             if should_val {
-                best_val_loss = best_val_loss.min(val_loss);
+                if val_loss < best_val_loss {
+                    best_val_loss = val_loss;
+                    save_best_model(
+                        &cfg.checkpoint_dir,
+                        step,
+                        &run_id,
+                        best_val_loss,
+                        cfg.seed,
+                        &model_cfg,
+                        &model,
+                    )?;
+                    eprintln!(
+                        "[ckpt {step}] new best val_loss={val_loss:.4} (saved model_best.bpk)"
+                    );
+                }
                 last_val_summary = Some(ValidationSummary::from_metrics(
                     Some(step),
-                    1,
+                    val_batches.len(),
                     val_loss,
                     &val_metrics,
                 ));
                 eprintln!(
-                    "[val {step}] loss={val_loss:.4} masked_in={:.2}dB masked_pred={:.2}dB (gain={:+.2}dB) l1_in={:.4} l1_pred={:.4} unmasked={:.2}dB tce={:.4}",
+                    "[val {step}] ({} batches) loss={val_loss:.4} masked_in={:.2}dB masked_pred={:.2}dB (gain={:+.2}dB) l1_in={:.4} l1_pred={:.4} unmasked={:.2}dB tce={:.4}",
+                    val_batches.len(),
                     val_metrics.psnr_masked_input,
                     val_metrics.psnr_masked_pred,
                     val_metrics.psnr_masked_gain,
@@ -709,6 +926,24 @@ pub fn run_training<B: AutodiffBackend>(
                     val_metrics.psnr_unmasked_pred,
                     val_metrics.temporal_consistency_error
                 );
+
+                if let Some(target_gain) = cfg.target_psnr_gain {
+                    if val_metrics.psnr_masked_gain >= target_gain
+                        && val_metrics.psnr_unmasked_pred >= 35.0
+                        && val_metrics.temporal_consistency_error < 0.03
+                    {
+                        consecutive_target_hits += 1;
+                    } else {
+                        consecutive_target_hits = 0;
+                    }
+                    if consecutive_target_hits >= 2 && step >= 300 {
+                        eprintln!(
+                            "[depixy-train] Quality target reached for {consecutive_target_hits} consecutive validations (step={step}, gain={:+.2}dB >= +{target_gain:.2}dB); stopping cleanly.",
+                            val_metrics.psnr_masked_gain
+                        );
+                        stopped_on_target = true;
+                    }
+                }
             }
         }
 
@@ -731,11 +966,15 @@ pub fn run_training<B: AutodiffBackend>(
             );
         }
 
+        if stopped_on_target {
+            break;
+        }
+
         step += 1;
     }
 
-    // Bounded completion: ensure final validation, checkpoint, summary JSON, and TB flush.
-    if cfg.max_steps.is_some() && last_completed_step >= start_step {
+    // Bounded completion or quality-target stop: ensure final validation, checkpoint, summary JSON, and TB flush.
+    if (cfg.max_steps.is_some() || stopped_on_target) && last_completed_step >= start_step {
         let need_final_val = cfg.val_every == 0 || last_completed_step % cfg.val_every != 0;
         let need_final_img =
             cfg.tb_image_every > 0 && last_completed_step % cfg.tb_image_every != 0;
@@ -743,7 +982,7 @@ pub fn run_training<B: AutodiffBackend>(
             let valid_model = model.valid();
             let (val_loss, val_metrics) = run_validation_eval(
                 &valid_model,
-                &val_batch,
+                &val_batches,
                 &cfg.loss_config,
                 device,
                 last_completed_step,
@@ -751,10 +990,21 @@ pub fn run_training<B: AutodiffBackend>(
                 need_final_img,
                 &mut tb_logger,
             )?;
-            best_val_loss = best_val_loss.min(val_loss);
+            if val_loss < best_val_loss {
+                best_val_loss = val_loss;
+                save_best_model(
+                    &cfg.checkpoint_dir,
+                    last_completed_step,
+                    &run_id,
+                    best_val_loss,
+                    cfg.seed,
+                    &model_cfg,
+                    &model,
+                )?;
+            }
             last_val_summary = Some(ValidationSummary::from_metrics(
                 Some(last_completed_step),
-                1,
+                val_batches.len(),
                 val_loss,
                 &val_metrics,
             ));

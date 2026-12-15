@@ -1,17 +1,20 @@
 use depixy_data::DataError;
 use depixy_data::augment::{AugmentConfig, augment_clip};
 use depixy_data::cache::{
-    ClipCacheIndex, downscale_frames_short_side, read_cached_clip, write_cached_clip,
+    ClipCacheIndex, compute_scene_bucket, downscale_frames_short_side, parse_clip_scene_meta,
+    read_cached_clip, write_cached_clip,
 };
 use depixy_data::degrade::{
     DegradeConfig, apply_jpeg_roundtrip, block_average_frame, degrade_clip,
 };
 use depixy_data::discovery::{
-    VideoIndex, resolve_dataset_dir, resolve_dataset_dir_with_candidates,
+    VideoIndex, resolve_dataset_dir, resolve_dataset_dir_with_candidates, series_group_id,
+    video_series_key,
 };
 use depixy_data::loader::{
     ClipBatchData, ClipBatchLoader, DataLoaderConfig, SyntheticClipSource,
-    build_fixed_cached_val_batch, build_fixed_synthetic_val_batch, build_fixed_val_batch,
+    build_fixed_cached_val_batch, build_fixed_cached_val_batches, build_fixed_synthetic_val_batch,
+    build_fixed_val_batch,
 };
 use depixy_data::mosaic_detect::{MosaicFilterConfig, analyze_frame_pixelation, is_clip_clean};
 use depixy_data::video::{
@@ -665,6 +668,148 @@ fn test_dpxc_clip_cache_roundtrip_and_cached_loader() {
     let batch = loader.next_batch().unwrap();
     assert_eq!(batch.inputs.len(), 2 * 4 * 3 * 128 * 128);
     assert_eq!(batch.masks.len(), 2 * 4 * 128 * 128);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_series_stratification_scene_meta_and_diverse_batch_selection() {
+    // 1. video_series_key normalizes parent folders and ignores generic HD/SD buckets
+    assert_eq!(
+        video_series_key(Path::new("/data/HD/ShowAlpha/ep1.mp4")),
+        "showalpha"
+    );
+    assert_eq!(
+        video_series_key(Path::new("/data/SD/ShowAlpha/ep1_ov.mp4")),
+        "showalpha"
+    );
+    assert_eq!(
+        video_series_key(Path::new("/data/HD/Standalone_Clip.mp4")),
+        "standalone_clip"
+    );
+    assert_eq!(
+        series_group_id(Path::new("/data/HD/ShowAlpha/ep1.mp4")),
+        series_group_id(Path::new("/data/SD/ShowAlpha/ep2.mp4"))
+    );
+
+    // 2. When >= 20 series exist, train and val never share a series
+    let root = temp_dir("series_strat");
+    for s in 0..30 {
+        let dir = root.join(format!("HD/Series_{s:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ep1.mp4"), b"a").unwrap();
+        fs::write(dir.join("ep2.mp4"), b"b").unwrap();
+    }
+    let idx = VideoIndex::scan(&root, 42).unwrap();
+    assert!(!idx.train_videos.is_empty());
+    assert!(!idx.val_videos.is_empty());
+    let train_keys: std::collections::HashSet<String> = idx
+        .train_videos
+        .iter()
+        .map(|p| video_series_key(p))
+        .collect();
+    for vp in &idx.val_videos {
+        assert!(
+            !train_keys.contains(&video_series_key(vp)),
+            "validation series leaked into train: {}",
+            vp.display()
+        );
+    }
+
+    // 3. compute_scene_bucket distinguishes dark neutral vs bright warm frames
+    let dark = RgbFrame::new(16, 16, vec![25u8; 16 * 16 * 3]).unwrap();
+    let bright_warm = RgbFrame::new(
+        16,
+        16,
+        (0..16 * 16).flat_map(|_| [235u8, 120u8, 110u8]).collect(),
+    )
+    .unwrap();
+    let b_dark = compute_scene_bucket(&dark);
+    let b_warm = compute_scene_bucket(&bright_warm);
+    assert_ne!(b_dark, b_warm);
+    assert_eq!(b_dark & 0x03, 0);
+    assert_eq!(b_warm & 0x03, 1);
+
+    // 4. parse_clip_scene_meta & diverse cached batching / multi-batch validation
+    assert_eq!(
+        parse_clip_scene_meta(Path::new("clip_000123_gdeadbeef_b0b.dpxc")),
+        Some((0xdead_beef, 0x0b))
+    );
+    assert_eq!(parse_clip_scene_meta(Path::new("clip_000000.dpxc")), None);
+
+    let cache_root = root.join("cache");
+    let train_dir = cache_root.join("train");
+    let val_dir = cache_root.join("val");
+    fs::create_dir_all(&train_dir).unwrap();
+    fs::create_dir_all(&val_dir).unwrap();
+
+    // Create 8 distinct series/bucket cached clips with unique pixel intensities
+    let mut train_paths = Vec::new();
+    for i in 0..8usize {
+        let mut frames = Vec::new();
+        for f in 0..4usize {
+            let val = ((i * 25 + f * 3) as u8).saturating_add(10);
+            frames.push(RgbFrame::new(64, 64, vec![val; 64 * 64 * 3]).unwrap());
+        }
+        let p = train_dir.join(format!("clip_{i:06}_g{:08x}_b{:02x}.dpxc", i + 100, i % 16));
+        write_cached_clip(&p, &frames).unwrap();
+        train_paths.push(p);
+    }
+    let val_paths: Vec<std::path::PathBuf> = (0..6usize)
+        .map(|i| {
+            let mut frames = Vec::new();
+            for f in 0..4usize {
+                let val = ((i * 30 + f * 2) as u8).saturating_add(20);
+                frames.push(RgbFrame::new(64, 64, vec![val; 64 * 64 * 3]).unwrap());
+            }
+            let p = val_dir.join(format!(
+                "clip_{i:06}_g{:08x}_b{:02x}.dpxc",
+                i + 900,
+                (i * 3) % 16
+            ));
+            write_cached_clip(&p, &frames).unwrap();
+            p
+        })
+        .collect();
+
+    let mut cfg = DataLoaderConfig {
+        batch_size: 4,
+        seq_len: 4,
+        height: 48,
+        width: 48,
+        num_workers: 1,
+        prefetch_capacity: 2,
+        seed: 55,
+        ..DataLoaderConfig::default()
+    };
+    cfg.augment = AugmentConfig::val_deterministic(48, 48);
+
+    // Every sample inside a batch must come from a distinct clip/scene (distinct mean values)
+    let loader = ClipBatchLoader::new_cached(train_paths, cfg.clone()).unwrap();
+    let b = loader.next_batch().unwrap();
+    let per_item = b.seq_len * 3 * b.height * b.width;
+    let means: Vec<f32> = (0..4)
+        .map(|bi| {
+            let slice = &b.targets[bi * per_item..(bi + 1) * per_item];
+            slice.iter().sum::<f32>() / (slice.len() as f32)
+        })
+        .collect();
+    for i in 0..means.len() {
+        for j in (i + 1)..means.len() {
+            assert!(
+                (means[i] - means[j]).abs() > 0.02,
+                "expected distinct scenes inside batch, got means={means:?}"
+            );
+        }
+    }
+
+    // Deterministic multi-batch validation
+    let vb1 = build_fixed_cached_val_batches(&val_paths, &cfg, 2, 123).unwrap();
+    let vb2 = build_fixed_cached_val_batches(&val_paths, &cfg, 2, 123).unwrap();
+    assert_eq!(vb1.len(), 2);
+    assert_eq!(vb1[0].targets, vb2[0].targets);
+    assert_eq!(vb1[1].targets, vb2[1].targets);
+    assert_ne!(vb1[0].targets, vb1[1].targets);
 
     let _ = fs::remove_dir_all(&root);
 }

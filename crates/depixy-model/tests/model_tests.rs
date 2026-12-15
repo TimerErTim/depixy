@@ -2,7 +2,8 @@ use burn::backend::{Autodiff, Flex};
 use burn::tensor::{Distribution, ElementConversion, Tensor, TensorData, backend::Backend};
 use depixy_model::{
     DepixyLossConfig, DepixyModelConfig, DepixyNet, compute_depixy_loss, compute_depixy_metrics,
-    partition_spatiotemporal_windows, select_window_size, unpartition_spatiotemporal_windows,
+    partition_spatiotemporal_windows, select_window_size, temporal_shift_5d,
+    unpartition_spatiotemporal_windows,
 };
 
 type CpuBackend = Flex;
@@ -301,6 +302,7 @@ fn cpu_autodiff_gradient_flow_all_stages() {
         &grads,
     );
     assert_grad_finite_nonzero("up3.conv.weight", &model.up3.conv.weight, &grads);
+    assert_grad_finite_nonzero("dec3_attn.qkv.weight", &model.dec3_attn.qkv.weight, &grads);
     assert_grad_finite_nonzero("dec2_fuse.weight", &model.dec2_fuse.weight, &grads);
     assert_grad_finite_nonzero(
         "dec1_res2.conv2.weight",
@@ -382,6 +384,11 @@ fn cuda_forward_loss_backward_and_metrics() {
         &grads,
     );
     assert_grad_finite_nonzero("cuda up3.conv.weight", &model.up3.conv.weight, &grads);
+    assert_grad_finite_nonzero(
+        "cuda dec3_attn.qkv.weight",
+        &model.dec3_attn.qkv.weight,
+        &grads,
+    );
     assert_grad_finite_nonzero("cuda up1.conv.weight", &model.up1.conv.weight, &grads);
     assert_grad_finite_nonzero("cuda head_conv.weight", &model.head_conv.weight, &grads);
 
@@ -429,4 +436,56 @@ fn spatiotemporal_window_partition_roundtrip_and_non_div4() {
     let (inputs, _targets, masks) = make_synthetic_batch::<CpuBackend>(1, 2, 40, 40, &device);
     let out = model.forward(inputs, masks);
     assert_eq!(out.reconstructed.dims(), [1, 2, 3, 40, 40]);
+}
+
+#[test]
+fn temporal_shift_replicate_boundary_and_t1_identity() {
+    let device = Default::default();
+    let x1 = Tensor::<CpuBackend, 5>::from_data(
+        TensorData::new(
+            (0..16).map(|v| v as f32).collect::<Vec<_>>(),
+            [1, 1, 16, 1, 1],
+        ),
+        &device,
+    );
+    let y1 = temporal_shift_5d(x1.clone());
+    assert_eq!(
+        y1.into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+        x1.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+    );
+
+    // [1, 3, 16, 1, 1], value at frame t and channel c is (t * 100 + c)
+    let mut vals = Vec::with_capacity(3 * 16);
+    for t in 0..3 {
+        for c in 0..16 {
+            vals.push((t * 100 + c) as f32);
+        }
+    }
+    let x3 = Tensor::<CpuBackend, 5>::from_data(TensorData::new(vals, [1, 3, 16, 1, 1]), &device);
+    let y3 = temporal_shift_5d(x3)
+        .into_data()
+        .convert::<f32>()
+        .to_vec::<f32>()
+        .unwrap();
+
+    // fold = 16 / 8 = 2: channels 0..2 from prev frame (t=0 replicated), 2..4 from next frame (t=2 replicated), 4..16 unchanged
+    for t in 0..3usize {
+        let prev_t = t.saturating_sub(1);
+        let next_t = (t + 1).min(2);
+        for c in 0..16 {
+            let expected_t = if c < 2 {
+                prev_t
+            } else if c < 4 {
+                next_t
+            } else {
+                t
+            };
+            let actual = y3[t * 16 + c];
+            let expected = (expected_t * 100 + c) as f32;
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "t={t} c={c}: expected {expected}, got {actual}"
+            );
+        }
+    }
 }

@@ -114,6 +114,26 @@ struct TrainArgs {
     /// Disable FP16 mixed-precision (AMP) Tensor Core acceleration on CUDA.
     #[arg(long)]
     no_amp: bool,
+
+    /// Micro-batches to accumulate per optimizer step.
+    #[arg(long, default_value_t = 1)]
+    grad_accum_steps: usize,
+
+    /// Number of diverse validation batches to evaluate per validation step.
+    #[arg(long, default_value_t = 8)]
+    val_batches: usize,
+
+    /// Optional masked PSNR gain target (dB) to stop cleanly after 2 consecutive validations.
+    #[arg(long)]
+    target_psnr_gain: Option<f32>,
+
+    /// Base channel count C0 for `DepixyNet`.
+    #[arg(long, default_value_t = 32)]
+    base_channels: usize,
+
+    /// Number of spatio-temporal attention blocks in `DepixyNet` bottleneck.
+    #[arg(long, default_value_t = 2)]
+    num_temporal_blocks: usize,
 }
 
 #[derive(Args, Debug)]
@@ -161,6 +181,26 @@ struct ValidateArgs {
     /// Disable FP16 mixed-precision (AMP) Tensor Core acceleration on CUDA.
     #[arg(long)]
     no_amp: bool,
+
+    /// Micro-batches to accumulate per optimizer step.
+    #[arg(long, default_value_t = 1)]
+    grad_accum_steps: usize,
+
+    /// Number of diverse validation batches to evaluate per validation step.
+    #[arg(long, default_value_t = 8)]
+    val_batches: usize,
+
+    /// Optional masked PSNR gain target (dB) to stop cleanly after 2 consecutive validations.
+    #[arg(long)]
+    target_psnr_gain: Option<f32>,
+
+    /// Base channel count C0 for `DepixyNet`.
+    #[arg(long, default_value_t = 32)]
+    base_channels: usize,
+
+    /// Number of spatio-temporal attention blocks in `DepixyNet` bottleneck.
+    #[arg(long, default_value_t = 2)]
+    num_temporal_blocks: usize,
 }
 
 #[derive(Args, Debug)]
@@ -174,11 +214,11 @@ struct PrepareCacheArgs {
     out_dir: PathBuf,
 
     /// Number of clean training clips to extract.
-    #[arg(long, default_value_t = 400)]
+    #[arg(long, default_value_t = 2400)]
     num_train: usize,
 
     /// Number of clean validation clips to extract.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 64)]
     num_val: usize,
 
     /// Frames per extracted clip.
@@ -186,11 +226,11 @@ struct PrepareCacheArgs {
     seq_len: usize,
 
     /// Downscale shortest spatial dimension to at most this size (after native mosaic filtering).
-    #[arg(long, default_value_t = 320)]
+    #[arg(long, default_value_t = 256)]
     max_side: u32,
 
     /// Parallel extraction worker threads.
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 12)]
     num_workers: usize,
 
     /// Deterministic RNG seed.
@@ -204,6 +244,9 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Train(args) => {
             let tb_dir = args.tb_dir.unwrap_or_else(default_tb_dir);
+            let model_config = DepixyModelConfig::new()
+                .with_base_channels(args.base_channels)
+                .with_num_temporal_blocks(args.num_temporal_blocks);
             let cfg = TrainConfig {
                 data_dir: args.data_dir,
                 cache_dir: args.cache_dir,
@@ -224,7 +267,10 @@ fn main() -> Result<()> {
                 tb_image_every: args.tb_image_every,
                 keep_last_checkpoints: args.keep_last_checkpoints,
                 seed: args.seed,
-                model_config: DepixyModelConfig::default(),
+                grad_accum_steps: args.grad_accum_steps.max(1),
+                val_batches: args.val_batches.max(1),
+                target_psnr_gain: args.target_psnr_gain,
+                model_config,
                 loss_config: DepixyLossConfig::default(),
                 use_synthetic_for_test: false,
                 num_workers: args.num_workers,

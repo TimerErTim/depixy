@@ -1,4 +1,5 @@
 use crate::DataError;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -110,12 +111,25 @@ impl VideoIndex {
             return Err(DataError::NoVideosFound(root.to_path_buf()));
         }
 
+        let mut distinct_series = BTreeSet::new();
+        for path in &all_videos {
+            distinct_series.insert(video_series_key(path));
+        }
+        let stratify_by_series = distinct_series.len() >= 20;
+
         let mut train_videos = Vec::new();
         let mut val_videos = Vec::new();
 
         for path in &all_videos {
-            let rel = path.strip_prefix(root).unwrap_or(path);
-            let h = stable_fnv1a64(seed, rel.to_string_lossy().as_bytes());
+            let hash_key = if stratify_by_series {
+                video_series_key(path)
+            } else {
+                path.strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let h = stable_fnv1a64(seed, hash_key.as_bytes());
             if h.is_multiple_of(20) {
                 val_videos.push(path.clone());
             } else {
@@ -157,6 +171,32 @@ pub fn is_supported_video(path: &Path) -> bool {
             SUPPORTED_EXTENSIONS.contains(&lower.as_str())
         })
         .unwrap_or(false)
+}
+
+/// Normalize a video path into its anime series identifier (parent series folder unless it is
+/// a generic top-level bucket such as `HD`/`SD`, in which case the file stem is used).
+pub fn video_series_key(path: &Path) -> String {
+    if let Some(parent_name) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        let norm = parent_name.trim().to_ascii_lowercase();
+        if !norm.is_empty() && norm != "hd" && norm != "sd" {
+            return norm;
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().to_ascii_lowercase())
+}
+
+/// Deterministic 32-bit FNV-1a identifier for a video's anime series.
+pub fn series_group_id(path: &Path) -> u32 {
+    let key = video_series_key(path);
+    (stable_fnv1a64(0x4450_5853, key.as_bytes()) & 0xffff_ffff) as u32
 }
 
 /// Stable 64-bit FNV-1a hash seeded with `seed` (independent of Rust toolchain/process hash seed).

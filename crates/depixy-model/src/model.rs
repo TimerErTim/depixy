@@ -57,6 +57,7 @@ pub struct DepixyNet<B: Backend> {
     pub dec3_res1: ResBlock2d<B>,
     pub dec3_res2: ResBlock2d<B>,
     pub dec3_se: ChannelSE<B>,
+    pub dec3_attn: SpatioTemporalWindowBlock<B>,
 
     // Decoder level 2 -> 1 (H/2 x W/2, C1)
     pub up2: NearestConvUpsample<B>,
@@ -115,7 +116,9 @@ impl<B: Backend> DepixyNet<B> {
         // Downsample 3 + Spatio-Temporal Bottleneck (C3)
         let down3 = SpaceToDepthDownsample::new(c2, c3, device);
         let temporal_blocks = (0..cfg.num_temporal_blocks.max(1))
-            .map(|_| SpatioTemporalWindowBlock::new(c3, g, slope, device))
+            .map(|idx| {
+                SpatioTemporalWindowBlock::new_with_shift(c3, g, slope, idx % 2 == 1, device)
+            })
             .collect();
 
         // Decoder 3 -> 2 (C2)
@@ -126,6 +129,7 @@ impl<B: Backend> DepixyNet<B> {
         let dec3_res1 = ResBlock2d::new(c2, g, slope, device);
         let dec3_res2 = ResBlock2d::new(c2, g, slope, device);
         let dec3_se = ChannelSE::new(c2, se_red, slope, device);
+        let dec3_attn = SpatioTemporalWindowBlock::new_with_shift(c2, g, slope, false, device);
 
         // Decoder 2 -> 1 (C1)
         let up2 = NearestConvUpsample::new(c2, c1, device);
@@ -144,13 +148,13 @@ impl<B: Backend> DepixyNet<B> {
         let dec1_res1 = ResBlock2d::new(c0, g, slope, device);
         let dec1_res2 = ResBlock2d::new(c0, g, slope, device);
 
-        // Small output head init keeps initial output near identity while keeping F32 boundary grads accurate
+        // Small output head init keeps initial output near identity while giving 2x early gradient flow
         let head_conv = Conv2dConfig::new([c0, 3], [3, 3])
             .with_padding(PaddingConfig2d::Same)
             .with_bias(false)
             .with_initializer(Initializer::Normal {
                 mean: 0.0,
-                std: 2e-4,
+                std: 4e-4,
             })
             .init(device);
 
@@ -176,6 +180,7 @@ impl<B: Backend> DepixyNet<B> {
             dec3_res1,
             dec3_res2,
             dec3_se,
+            dec3_attn,
             up2,
             dec2_fuse,
             dec2_res1,
@@ -220,19 +225,19 @@ impl<B: Backend> DepixyNet<B> {
             amp,
         );
 
-        // Encoder Level 2
+        // Encoder Level 2 (H/2): Residual TSM inside enc2_res1
         let e2 = self.down1.forward_amp(skip0.clone(), amp);
         let skip1 = self.enc2_se.forward_amp(
             self.enc2_res2
-                .forward_amp(self.enc2_res1.forward_amp(e2, amp), amp),
+                .forward_amp(self.enc2_res1.forward_amp_tsm(e2, b, t, amp), amp),
             amp,
         );
 
-        // Encoder Level 3
+        // Encoder Level 3 (H/4): Residual TSM inside enc3_res1
         let e3 = self.down2.forward_amp(skip1.clone(), amp);
         let skip2 = self.enc3_se.forward_amp(
             self.enc3_res2
-                .forward_amp(self.enc3_res1.forward_amp(e3, amp), amp),
+                .forward_amp(self.enc3_res1.forward_amp_tsm(e3, b, t, amp), amp),
             amp,
         );
 
@@ -245,25 +250,30 @@ impl<B: Backend> DepixyNet<B> {
         }
         let bneck_2d = bneck_5d.reshape([b * t, c3, hb, wb]);
 
-        // Decoder 3 -> 2
+        // Decoder 3 -> 2 (H/4): Residual TSM inside dec3_res1 + H/4 windowed attention
         let d3 = self.up3.forward_amp(bneck_2d, amp);
         let d3 = conv2d_amp(&self.dec3_fuse, Tensor::cat(vec![d3, skip2], 1), amp);
         let d3 = self.dec3_se.forward_amp(
             self.dec3_res2
-                .forward_amp(self.dec3_res1.forward_amp(d3, amp), amp),
+                .forward_amp(self.dec3_res1.forward_amp_tsm(d3, b, t, amp), amp),
             amp,
         );
+        let [_, c2, h4, w4] = d3.dims();
+        let d3 = self
+            .dec3_attn
+            .forward_amp(d3.reshape([b, t, c2, h4, w4]), amp)
+            .reshape([b * t, c2, h4, w4]);
 
-        // Decoder 2 -> 1
+        // Decoder 2 -> 1 (H/2): Residual TSM inside dec2_res1
         let d2 = self.up2.forward_amp(d3, amp);
         let d2 = conv2d_amp(&self.dec2_fuse, Tensor::cat(vec![d2, skip1], 1), amp);
         let d2 = self.dec2_se.forward_amp(
             self.dec2_res2
-                .forward_amp(self.dec2_res1.forward_amp(d2, amp), amp),
+                .forward_amp(self.dec2_res1.forward_amp_tsm(d2, b, t, amp), amp),
             amp,
         );
 
-        // Decoder 1 -> 0
+        // Decoder 1 -> 0 (H x W): pure 2D spatial refinement
         let d1 = self.up1.forward_amp(d2, amp);
         let d1 = conv2d_amp(&self.dec1_fuse, Tensor::cat(vec![d1, skip0], 1), amp);
         let d1 = self

@@ -1,12 +1,13 @@
 use crate::DataError;
 use crate::augment::{AugmentConfig, augment_clip};
-use crate::cache::read_cached_clip;
+use crate::cache::{parse_clip_scene_meta, read_cached_clip};
 use crate::degrade::{DegradeConfig, DegradedClip, degrade_clip};
-use crate::discovery::VideoIndex;
+use crate::discovery::{VideoIndex, series_group_id};
 use crate::mosaic_detect::{MosaicFilterConfig, is_clip_clean};
 use crate::video::{RgbFrame, decode_clip_native, probe_video, sample_clip_start_sec};
 use crossbeam_channel::{Receiver, bounded};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -401,13 +402,15 @@ impl ClipBatchLoader {
             let handle = thread::Builder::new()
                 .name(format!("depixy-cache-loader-{worker_id}"))
                 .spawn(move || {
+                    let entries = build_cached_entries(&files_w);
                     let mut rng = StdRng::seed_from_u64(
                         cfg_w
                             .seed
-                            .wrapping_add((worker_id as u64).wrapping_mul(0x9e3779b97f4a7c15)),
+                            .wrapping_add((worker_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
                     );
+                    let mut deck = CachedClipDeck::new(&entries, &mut rng);
                     while !stop_w.load(Ordering::Relaxed) {
-                        let res = build_cached_batch(&files_w, &cfg_w, &mut rng, &stop_w);
+                        let res = build_cached_batch(&mut deck, &cfg_w, &mut rng, &stop_w);
                         if stop_w.load(Ordering::Relaxed) {
                             break;
                         }
@@ -557,28 +560,118 @@ fn build_synthetic_batch(
     ClipBatchData::from_degraded_clips(&clips)
 }
 
+#[derive(Debug, Clone)]
+struct CachedClipEntry {
+    path: PathBuf,
+    series_id: u32,
+    scene_bucket: u8,
+}
+
+fn build_cached_entries(clip_files: &[PathBuf]) -> Vec<CachedClipEntry> {
+    clip_files
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| {
+            let (series_id, scene_bucket) =
+                parse_clip_scene_meta(path).unwrap_or((idx as u32, (idx % 16) as u8));
+            CachedClipEntry {
+                path: path.clone(),
+                series_id,
+                scene_bucket,
+            }
+        })
+        .collect()
+}
+
+fn shuffle_indices(deck: &mut [usize], rng: &mut (impl Rng + ?Sized)) {
+    for i in (1..deck.len()).rev() {
+        let j = rng.random_range(0..=i);
+        deck.swap(i, j);
+    }
+}
+
+struct CachedClipDeck<'a> {
+    entries: &'a [CachedClipEntry],
+    order: Vec<usize>,
+    cursor: usize,
+}
+
+impl<'a> CachedClipDeck<'a> {
+    fn new(entries: &'a [CachedClipEntry], rng: &mut (impl Rng + ?Sized)) -> Self {
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        shuffle_indices(&mut order, rng);
+        Self {
+            entries,
+            order,
+            cursor: 0,
+        }
+    }
+
+    fn draw_diverse(
+        &mut self,
+        used_series: &[u32],
+        used_buckets: &[u8],
+        rng: &mut (impl Rng + ?Sized),
+    ) -> &'a CachedClipEntry {
+        if self.cursor >= self.order.len() {
+            shuffle_indices(&mut self.order, rng);
+            self.cursor = 0;
+        }
+        let pos = self.cursor;
+        let end = (pos + 64).min(self.order.len());
+
+        let mut chosen = None;
+        for k in pos..end {
+            let e = &self.entries[self.order[k]];
+            if !used_series.contains(&e.series_id) && !used_buckets.contains(&e.scene_bucket) {
+                chosen = Some(k);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            for k in pos..end {
+                let e = &self.entries[self.order[k]];
+                if !used_series.contains(&e.series_id) {
+                    chosen = Some(k);
+                    break;
+                }
+            }
+        }
+        let pick_k = chosen.unwrap_or(pos);
+        self.order.swap(pos, pick_k);
+        self.cursor += 1;
+        &self.entries[self.order[pos]]
+    }
+}
+
 fn sample_cached_clip(
-    clip_files: &[PathBuf],
+    deck: &mut CachedClipDeck<'_>,
+    used_series: &[u32],
+    used_buckets: &[u8],
     cfg: &DataLoaderConfig,
     rng: &mut (impl Rng + ?Sized),
     stop: &AtomicBool,
-) -> Result<Vec<RgbFrame>, DataError> {
+) -> Result<(Vec<RgbFrame>, u32, u8), DataError> {
     let max_attempts = cfg.max_attempts_per_item.max(1);
     for _ in 0..max_attempts {
         if stop.load(Ordering::Relaxed) {
             return Err(DataError::ChannelClosed);
         }
-        let idx = rng.random_range(0..clip_files.len());
-        let Ok(frames) = read_cached_clip(&clip_files[idx]) else {
+        let entry = deck.draw_diverse(used_series, used_buckets, rng);
+        let Ok(mut frames) = read_cached_clip(&entry.path) else {
             continue;
         };
-        if frames.len() == cfg.seq_len {
-            return Ok(frames);
+        if frames.len() < cfg.seq_len {
+            continue;
         }
         if frames.len() > cfg.seq_len {
             let start = rng.random_range(0..=frames.len() - cfg.seq_len);
-            return Ok(frames[start..start + cfg.seq_len].to_vec());
+            frames = frames[start..start + cfg.seq_len].to_vec();
         }
+        if rng.random_bool(0.5) {
+            frames.reverse();
+        }
+        return Ok((frames, entry.series_id, entry.scene_bucket));
     }
     Err(DataError::NoCleanClipFound {
         attempts: max_attempts,
@@ -586,19 +679,133 @@ fn sample_cached_clip(
 }
 
 fn build_cached_batch(
-    clip_files: &[PathBuf],
+    deck: &mut CachedClipDeck<'_>,
     cfg: &DataLoaderConfig,
     rng: &mut (impl Rng + ?Sized),
     stop: &AtomicBool,
 ) -> Result<ClipBatchData, DataError> {
     let mut clips = Vec::with_capacity(cfg.batch_size);
+    let mut used_series = Vec::with_capacity(cfg.batch_size);
+    let mut used_buckets = Vec::with_capacity(cfg.batch_size);
     for _ in 0..cfg.batch_size {
-        let cached = sample_cached_clip(clip_files, cfg, rng, stop)?;
+        let (cached, series_id, scene_bucket) =
+            sample_cached_clip(deck, &used_series, &used_buckets, cfg, rng, stop)?;
+        used_series.push(series_id);
+        used_buckets.push(scene_bucket);
         let aug = augment_clip(&cached, &cfg.augment, rng)?;
         let degraded = degrade_clip(&aug, &cfg.degrade, rng)?;
         clips.push(degraded);
     }
     ClipBatchData::from_degraded_clips(&clips)
+}
+
+fn load_valid_cached_clip_at(entry: &CachedClipEntry, seq_len: usize) -> Option<Vec<RgbFrame>> {
+    let frames = read_cached_clip(&entry.path).ok()?;
+    if frames.len() >= seq_len {
+        Some(frames[..seq_len].to_vec())
+    } else {
+        None
+    }
+}
+
+/// Build multiple deterministic, series-diverse validation batches from `.dpxc` clips.
+pub fn build_fixed_cached_val_batches(
+    clip_files: &[PathBuf],
+    cfg: &DataLoaderConfig,
+    num_batches: usize,
+    seed: u64,
+) -> Result<Vec<ClipBatchData>, DataError> {
+    if clip_files.is_empty() {
+        return Err(DataError::InvalidConfig(
+            "no .dpxc clips available for cached validation batch".to_string(),
+        ));
+    }
+    let num_batches = num_batches.max(1);
+    let entries = build_cached_entries(clip_files);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let det_aug = AugmentConfig::val_deterministic(cfg.width as u32, cfg.height as u32);
+
+    let mut used_indices = HashSet::new();
+    let mut used_series = HashSet::new();
+    let mut batches = Vec::with_capacity(num_batches);
+
+    for b_idx in 0..num_batches {
+        let mut clips = Vec::with_capacity(cfg.batch_size);
+        let mut batch_buckets = Vec::with_capacity(cfg.batch_size);
+        let mut batch_series = Vec::with_capacity(cfg.batch_size);
+
+        for item_idx in 0..cfg.batch_size {
+            let stride = ((b_idx * cfg.batch_size + item_idx) * 7) % entries.len();
+            let candidate_idx = |step: usize| (stride + step) % entries.len();
+
+            let mut pick: Option<(usize, Vec<RgbFrame>)> = None;
+            // Tier 1: unused index, globally unused series, unused bucket in batch
+            for step in 0..entries.len() {
+                let i = candidate_idx(step);
+                let e = &entries[i];
+                if !used_indices.contains(&i)
+                    && !used_series.contains(&e.series_id)
+                    && !batch_buckets.contains(&e.scene_bucket)
+                    && let Some(frames) = load_valid_cached_clip_at(e, cfg.seq_len)
+                {
+                    pick = Some((i, frames));
+                    break;
+                }
+            }
+            // Tier 2: unused index, unused series in batch
+            if pick.is_none() {
+                for step in 0..entries.len() {
+                    let i = candidate_idx(step);
+                    let e = &entries[i];
+                    if !used_indices.contains(&i)
+                        && !batch_series.contains(&e.series_id)
+                        && let Some(frames) = load_valid_cached_clip_at(e, cfg.seq_len)
+                    {
+                        pick = Some((i, frames));
+                        break;
+                    }
+                }
+            }
+            // Tier 3: unused index
+            if pick.is_none() {
+                for step in 0..entries.len() {
+                    let i = candidate_idx(step);
+                    if !used_indices.contains(&i)
+                        && let Some(frames) = load_valid_cached_clip_at(&entries[i], cfg.seq_len)
+                    {
+                        pick = Some((i, frames));
+                        break;
+                    }
+                }
+            }
+            // Tier 4: any valid clip (e.g. tiny single-clip test fixture)
+            if pick.is_none() {
+                for step in 0..entries.len() {
+                    let i = candidate_idx(step);
+                    if let Some(frames) = load_valid_cached_clip_at(&entries[i], cfg.seq_len) {
+                        pick = Some((i, frames));
+                        break;
+                    }
+                }
+            }
+
+            let (chosen_idx, native) = pick.ok_or(DataError::NoCleanClipFound {
+                attempts: clip_files.len(),
+            })?;
+            used_indices.insert(chosen_idx);
+            used_series.insert(entries[chosen_idx].series_id);
+            batch_series.push(entries[chosen_idx].series_id);
+            batch_buckets.push(entries[chosen_idx].scene_bucket);
+
+            let aug = augment_clip(&native, &det_aug, &mut rng)?;
+            let degraded = degrade_clip(&aug, &cfg.degrade, &mut rng)?;
+            clips.push(degraded);
+        }
+
+        batches.push(ClipBatchData::from_degraded_clips(&clips)?);
+    }
+
+    Ok(batches)
 }
 
 /// Deterministic validation batch built from pre-extracted `.dpxc` clips.
@@ -607,45 +814,19 @@ pub fn build_fixed_cached_val_batch(
     cfg: &DataLoaderConfig,
     seed: u64,
 ) -> Result<ClipBatchData, DataError> {
-    if clip_files.is_empty() {
-        return Err(DataError::InvalidConfig(
-            "no .dpxc clips available for cached validation batch".to_string(),
-        ));
-    }
-
-    let mut rng = StdRng::seed_from_u64(seed);
-    let det_aug = AugmentConfig::val_deterministic(cfg.width as u32, cfg.height as u32);
-    let mut clips = Vec::with_capacity(cfg.batch_size);
-
-    for item_idx in 0..cfg.batch_size {
-        let mut chosen = None;
-        for attempt in 0..clip_files.len() {
-            let path = &clip_files[(item_idx + attempt) % clip_files.len()];
-            if let Ok(frames) = read_cached_clip(path)
-                && frames.len() >= cfg.seq_len
-            {
-                chosen = Some(frames[..cfg.seq_len].to_vec());
-                break;
-            }
-        }
-        let native = chosen.ok_or(DataError::NoCleanClipFound {
-            attempts: clip_files.len(),
-        })?;
-        let aug = augment_clip(&native, &det_aug, &mut rng)?;
-        let degraded = degrade_clip(&aug, &cfg.degrade, &mut rng)?;
-        clips.push(degraded);
-    }
-
-    ClipBatchData::from_degraded_clips(&clips)
+    let mut batches = build_fixed_cached_val_batches(clip_files, cfg, 1, seed)?;
+    batches
+        .pop()
+        .ok_or(DataError::NoCleanClipFound { attempts: 1 })
 }
 
-/// Build a fixed, deterministically seeded validation batch from `index.val_videos`
-/// (with deterministic center-crop + resize and deterministic degradation).
-pub fn build_fixed_val_batch(
+/// Build multiple deterministic, series-diverse validation batches from `index.val_videos`.
+pub fn build_fixed_val_batches(
     index: &VideoIndex,
     cfg: &DataLoaderConfig,
+    num_batches: usize,
     seed: u64,
-) -> Result<ClipBatchData, DataError> {
+) -> Result<Vec<ClipBatchData>, DataError> {
     let pool = if !index.val_videos.is_empty() {
         &index.val_videos
     } else {
@@ -657,43 +838,90 @@ pub fn build_fixed_val_batch(
         ));
     }
 
+    let num_batches = num_batches.max(1);
     let mut rng = StdRng::seed_from_u64(seed);
-    let stop = AtomicBool::new(false);
     let det_aug = AugmentConfig::val_deterministic(cfg.width as u32, cfg.height as u32);
-
-    let mut clips = Vec::with_capacity(cfg.batch_size);
     let max_attempts = cfg.max_attempts_per_item.max(1);
+    let mut used_series = HashSet::new();
+    let mut batches = Vec::with_capacity(num_batches);
 
-    for item_idx in 0..cfg.batch_size {
-        let mut chosen: Option<Vec<RgbFrame>> = None;
-        for attempt in 0..max_attempts {
-            let vid_idx = (item_idx + attempt * 7) % pool.len();
-            let path = &pool[vid_idx];
-            let Ok(meta) = probe_video(path) else {
-                continue;
-            };
-            let clip_dur = (cfg.seq_len as f64) / meta.fps.max(1.0);
-            let start_sec = sample_clip_start_sec(meta.duration_sec, clip_dur, &mut rng);
-            let Ok(frames) = decode_clip_native(path, start_sec, cfg.seq_len) else {
-                continue;
-            };
-            let (clean, _) = is_clip_clean(&frames, &cfg.mosaic_filter);
-            if clean {
-                chosen = Some(frames);
-                break;
+    for b_idx in 0..num_batches {
+        let mut clips = Vec::with_capacity(cfg.batch_size);
+        for item_idx in 0..cfg.batch_size {
+            let slot = b_idx * cfg.batch_size + item_idx;
+            let mut chosen: Option<(Vec<RgbFrame>, u32)> = None;
+            for attempt in 0..max_attempts {
+                let vid_idx = (slot + attempt * 7) % pool.len();
+                let path = &pool[vid_idx];
+                let sid = series_group_id(path);
+                if attempt < max_attempts / 2 && used_series.contains(&sid) && pool.len() > slot {
+                    continue;
+                }
+                let Ok(meta) = probe_video(path) else {
+                    continue;
+                };
+                let clip_dur = (cfg.seq_len as f64) / meta.fps.max(1.0);
+                let start_sec = sample_clip_start_sec(meta.duration_sec, clip_dur, &mut rng);
+                let Ok(frames) = decode_clip_native(path, start_sec, cfg.seq_len) else {
+                    continue;
+                };
+                let (clean, _) = is_clip_clean(&frames, &cfg.mosaic_filter);
+                if clean {
+                    chosen = Some((frames, sid));
+                    break;
+                }
             }
-        }
 
-        let native = chosen.ok_or(DataError::NoCleanClipFound {
-            attempts: max_attempts,
-        })?;
-        let aug = augment_clip(&native, &det_aug, &mut rng)?;
-        let degraded = degrade_clip(&aug, &cfg.degrade, &mut rng)?;
-        clips.push(degraded);
+            let (native, sid) = chosen.ok_or(DataError::NoCleanClipFound {
+                attempts: max_attempts,
+            })?;
+            used_series.insert(sid);
+            let aug = augment_clip(&native, &det_aug, &mut rng)?;
+            let degraded = degrade_clip(&aug, &cfg.degrade, &mut rng)?;
+            clips.push(degraded);
+        }
+        batches.push(ClipBatchData::from_degraded_clips(&clips)?);
     }
 
-    let _ = stop;
-    ClipBatchData::from_degraded_clips(&clips)
+    Ok(batches)
+}
+
+/// Build a fixed, deterministically seeded validation batch from `index.val_videos`
+/// (with deterministic center-crop + resize and deterministic degradation).
+pub fn build_fixed_val_batch(
+    index: &VideoIndex,
+    cfg: &DataLoaderConfig,
+    seed: u64,
+) -> Result<ClipBatchData, DataError> {
+    let mut batches = build_fixed_val_batches(index, cfg, 1, seed)?;
+    batches
+        .pop()
+        .ok_or(DataError::NoCleanClipFound { attempts: 1 })
+}
+
+/// Build multiple deterministic synthetic validation batches strictly for unit/CI tests.
+pub fn build_fixed_synthetic_val_batches(
+    cfg: &DataLoaderConfig,
+    num_batches: usize,
+    seed: u64,
+) -> Result<Vec<ClipBatchData>, DataError> {
+    let num_batches = num_batches.max(1);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let src = SyntheticClipSource::new((cfg.width as u32).max(256), (cfg.height as u32).max(256));
+    let det_aug = AugmentConfig::val_deterministic(cfg.width as u32, cfg.height as u32);
+
+    let mut batches = Vec::with_capacity(num_batches);
+    for _ in 0..num_batches {
+        let mut clips = Vec::with_capacity(cfg.batch_size);
+        for _ in 0..cfg.batch_size {
+            let native = src.generate_clean_clip(cfg.seq_len, &mut rng)?;
+            let aug = augment_clip(&native, &det_aug, &mut rng)?;
+            let degraded = degrade_clip(&aug, &cfg.degrade, &mut rng)?;
+            clips.push(degraded);
+        }
+        batches.push(ClipBatchData::from_degraded_clips(&clips)?);
+    }
+    Ok(batches)
 }
 
 /// Deterministic synthetic validation batch helper strictly for unit/CI tests.
@@ -701,16 +929,8 @@ pub fn build_fixed_synthetic_val_batch(
     cfg: &DataLoaderConfig,
     seed: u64,
 ) -> Result<ClipBatchData, DataError> {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let src = SyntheticClipSource::new((cfg.width as u32).max(256), (cfg.height as u32).max(256));
-    let det_aug = AugmentConfig::val_deterministic(cfg.width as u32, cfg.height as u32);
-
-    let mut clips = Vec::with_capacity(cfg.batch_size);
-    for _ in 0..cfg.batch_size {
-        let native = src.generate_clean_clip(cfg.seq_len, &mut rng)?;
-        let aug = augment_clip(&native, &det_aug, &mut rng)?;
-        let degraded = degrade_clip(&aug, &cfg.degrade, &mut rng)?;
-        clips.push(degraded);
-    }
-    ClipBatchData::from_degraded_clips(&clips)
+    let mut batches = build_fixed_synthetic_val_batches(cfg, 1, seed)?;
+    batches
+        .pop()
+        .ok_or(DataError::NoCleanClipFound { attempts: 1 })
 }

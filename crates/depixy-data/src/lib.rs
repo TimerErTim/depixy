@@ -13,16 +13,18 @@ use thiserror::Error;
 
 pub use augment::{AugmentConfig, augment_clip};
 pub use cache::{
-    CacheBuildStats, ClipCacheIndex, build_clip_cache, downscale_frames_short_side,
-    read_cached_clip, write_cached_clip,
+    CacheBuildStats, ClipCacheIndex, build_clip_cache, compute_scene_bucket,
+    downscale_frames_short_side, parse_clip_scene_meta, read_cached_clip, write_cached_clip,
 };
 pub use degrade::{DegradeConfig, DegradedClip, RegionShape, degrade_clip};
 pub use discovery::{
     CANONICAL_DATASET_DIR, FALLBACK_LOCAL_DIR, FALLBACK_NAS_DIR, VideoIndex, resolve_dataset_dir,
+    series_group_id, video_series_key,
 };
 pub use loader::{
     ClipBatchData, ClipBatchLoader, DataLoaderConfig, SyntheticClipSource,
-    build_fixed_cached_val_batch, build_fixed_synthetic_val_batch, build_fixed_val_batch,
+    build_fixed_cached_val_batch, build_fixed_cached_val_batches, build_fixed_synthetic_val_batch,
+    build_fixed_synthetic_val_batches, build_fixed_val_batch, build_fixed_val_batches,
 };
 pub use mosaic_detect::{
     MosaicAnalysis, MosaicFilterConfig, analyze_frame_pixelation,

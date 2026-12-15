@@ -125,6 +125,30 @@ impl<B: Backend> ResBlock2d<B> {
         let h = conv2d_amp(&self.conv2, h, amp_f16);
         x + h
     }
+
+    /// Residual Temporal Shift forward pass: shifts 1/8 prev + 1/8 next strictly inside the
+    /// residual conv branch (after `norm1 -> act1`), preserving the exact current-frame skip `x`.
+    pub fn forward_amp_tsm(
+        &self,
+        x: Tensor<B, 4>,
+        b: usize,
+        t: usize,
+        amp_f16: bool,
+    ) -> Tensor<B, 4> {
+        let h = self.norm1.forward(x.clone());
+        let h = self.act1.forward(h);
+        let h = if t > 1 {
+            let [_, c, hh, ww] = h.dims();
+            temporal_shift_5d(h.reshape([b, t, c, hh, ww])).reshape([b * t, c, hh, ww])
+        } else {
+            h
+        };
+        let h = conv2d_amp(&self.conv1, h, amp_f16);
+        let h = self.norm2.forward(h);
+        let h = self.act2.forward(h);
+        let h = conv2d_amp(&self.conv2, h, amp_f16);
+        x + h
+    }
 }
 
 /// Squeeze-and-Excitation channel attention block over `[N, C, H, W]`.
@@ -259,11 +283,65 @@ fn compute_num_heads(channels: usize) -> usize {
     1
 }
 
+/// Bidirectional Temporal Shift Module (TSM) over `[B, T, C, H, W]` with replicate edge padding.
+pub fn temporal_shift_5d<B: Backend>(x: Tensor<B, 5>) -> Tensor<B, 5> {
+    let [_, t, c, _, _] = x.dims();
+    let fold = c / 8;
+    if t <= 1 || fold == 0 || 2 * fold > c {
+        return x;
+    }
+    let ch_prev = x.clone().slice_dim(2, 0..fold);
+    let prev = Tensor::cat(
+        vec![
+            ch_prev.clone().slice_dim(1, 0..1),
+            ch_prev.slice_dim(1, 0..t - 1),
+        ],
+        1,
+    );
+    let ch_next = x.clone().slice_dim(2, fold..2 * fold);
+    let next = Tensor::cat(
+        vec![
+            ch_next.clone().slice_dim(1, 1..t),
+            ch_next.slice_dim(1, t - 1..t),
+        ],
+        1,
+    );
+    if 2 * fold == c {
+        return Tensor::cat(vec![prev, next], 2);
+    }
+    let keep = x.slice_dim(2, 2 * fold..c);
+    Tensor::cat(vec![prev, next, keep], 2)
+}
+
+fn cyclic_shift_5d<B: Backend>(
+    mut x: Tensor<B, 5>,
+    shift_h: usize,
+    shift_w: usize,
+    reverse: bool,
+) -> Tensor<B, 5> {
+    let [_, _, _, h, w] = x.dims();
+    let sh = shift_h % h.max(1);
+    if sh > 0 {
+        let split = if reverse { h - sh } else { sh };
+        let top = x.clone().slice_dim(3, 0..split);
+        let bot = x.slice_dim(3, split..h);
+        x = Tensor::cat(vec![bot, top], 3);
+    }
+    let sw = shift_w % w.max(1);
+    if sw > 0 {
+        let split = if reverse { w - sw } else { sw };
+        let left = x.clone().slice_dim(4, 0..split);
+        let right = x.slice_dim(4, split..w);
+        x = Tensor::cat(vec![right, left], 4);
+    }
+    x
+}
+
 /// Spatio-temporal bottleneck block combining 2D residual spatial mixing (bridging window borders)
 /// with windowed multi-head spatio-temporal self-attention over `[B, T, C, H, W]`.
 ///
 /// Replaces `Conv3d` (which executes a slow scalar loop on Burn 0.21 CUDA) with Tensor-Core-friendly
-/// `Conv2d` + batched `matmul` attention.
+/// `Conv2d` + batched `matmul` attention, supporting Swin-style half-window shifts across blocks.
 #[derive(Module, Debug)]
 pub struct SpatioTemporalWindowBlock<B: Backend> {
     pub spatial_res: ResBlock2d<B>,
@@ -271,6 +349,7 @@ pub struct SpatioTemporalWindowBlock<B: Backend> {
     pub qkv: Linear<B>,
     pub proj: Linear<B>,
     pub num_heads: usize,
+    pub shift_window: bool,
 }
 
 impl<B: Backend> SpatioTemporalWindowBlock<B> {
@@ -278,6 +357,16 @@ impl<B: Backend> SpatioTemporalWindowBlock<B> {
         channels: usize,
         num_groups: usize,
         leaky_relu_slope: f64,
+        device: &B::Device,
+    ) -> Self {
+        Self::new_with_shift(channels, num_groups, leaky_relu_slope, false, device)
+    }
+
+    pub fn new_with_shift(
+        channels: usize,
+        num_groups: usize,
+        leaky_relu_slope: f64,
+        shift_window: bool,
         device: &B::Device,
     ) -> Self {
         let spatial_res = ResBlock2d::new(channels, num_groups, leaky_relu_slope, device);
@@ -296,6 +385,7 @@ impl<B: Backend> SpatioTemporalWindowBlock<B> {
             qkv,
             proj,
             num_heads,
+            shift_window,
         }
     }
 
@@ -309,10 +399,17 @@ impl<B: Backend> SpatioTemporalWindowBlock<B> {
         let dh = c / nh;
 
         // 2D spatial residual mixes features across window boundaries
-        let x_5d = self
+        let mut x_5d = self
             .spatial_res
             .forward_amp(x.reshape([b * t, c, hb, wb]), amp_f16)
             .reshape([b, t, c, hb, wb]);
+
+        let ws = select_window_size(hb, wb);
+        let do_shift = self.shift_window && ws > 1;
+        let shift = ws / 2;
+        if do_shift {
+            x_5d = cyclic_shift_5d(x_5d, shift, shift, false);
+        }
 
         let (tokens, meta) = partition_spatiotemporal_windows(x_5d);
         let [n_win, s, _] = tokens.dims();
@@ -335,14 +432,20 @@ impl<B: Backend> SpatioTemporalWindowBlock<B> {
             .reshape([n_win, s, nh, dh])
             .permute([0, 2, 1, 3]);
 
-        let scale = 1.0_f32 / (dh as f32).sqrt();
+        // RMS-normalize Q and K along head dim in F32 before F16 matmul to prevent
+        // attention logit explosion and softmax collapse in deep AMP training.
+        let q_rms = (q.clone() * q.clone()).mean_dim(3).add_scalar(1e-6).sqrt();
+        let k_rms = (k.clone() * k.clone()).mean_dim(3).add_scalar(1e-6).sqrt();
+        let scale_half = (dh as f32).powf(-0.25);
+        let q = (q / q_rms).mul_scalar(scale_half);
+        let k = (k / k_rms).mul_scalar(scale_half);
+
         let scores = if amp_f16 {
             q.cast(FloatDType::F16)
                 .matmul(k.swap_dims(2, 3).cast(FloatDType::F16))
                 .cast(FloatDType::F32)
-                .mul_scalar(scale)
         } else {
-            q.matmul(k.swap_dims(2, 3)).mul_scalar(scale)
+            q.matmul(k.swap_dims(2, 3))
         };
         let attn = softmax(scores, 3);
         let ctx_raw = if amp_f16 {
@@ -355,7 +458,12 @@ impl<B: Backend> SpatioTemporalWindowBlock<B> {
         let ctx = ctx_raw.permute([0, 2, 1, 3]).reshape([n_win, s, c]);
 
         let tokens_out = tokens + linear_amp(&self.proj, ctx, amp_f16);
-        unpartition_spatiotemporal_windows(tokens_out, meta)
+        let out = unpartition_spatiotemporal_windows(tokens_out, meta);
+        if do_shift {
+            cyclic_shift_5d(out, shift, shift, true)
+        } else {
+            out
+        }
     }
 }
 

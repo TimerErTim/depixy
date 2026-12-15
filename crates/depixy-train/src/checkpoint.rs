@@ -27,6 +27,7 @@ pub struct CheckpointMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeTarget {
     Latest,
+    Best,
     Step(usize),
 }
 
@@ -35,9 +36,11 @@ impl ResumeTarget {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("latest") {
             Ok(Self::Latest)
+        } else if trimmed.eq_ignore_ascii_case("best") {
+            Ok(Self::Best)
         } else {
             let step = trimmed.parse::<usize>().with_context(|| {
-                format!("invalid checkpoint target '{raw}': expected 'latest' or non-negative integer step")
+                format!("invalid checkpoint target '{raw}': expected 'latest', 'best', or non-negative integer step")
             })?;
             Ok(Self::Step(step))
         }
@@ -96,7 +99,7 @@ pub fn list_complete_checkpoints(checkpoint_dir: &Path) -> Result<Vec<usize>> {
     Ok(complete)
 }
 
-/// Resolve a `ResumeTarget` (`Latest` or `Step(S)`) to concrete artifact paths.
+/// Resolve a `ResumeTarget` (`Latest` or `Step(S)`) to complete training checkpoint paths.
 pub fn resolve_checkpoint(checkpoint_dir: &Path, target: ResumeTarget) -> Result<CheckpointPaths> {
     let step = match target {
         ResumeTarget::Latest => {
@@ -107,6 +110,12 @@ pub fn resolve_checkpoint(checkpoint_dir: &Path, target: ResumeTarget) -> Result
                     checkpoint_dir.display()
                 )
             })?
+        }
+        ResumeTarget::Best => {
+            bail!(
+                "cannot resume optimizer state from 'best' in '{}' (no optimizer record saved); use 'latest' or a step number",
+                checkpoint_dir.display()
+            );
         }
         ResumeTarget::Step(s) => s,
     };
@@ -240,6 +249,67 @@ where
     Ok(saved)
 }
 
+/// Atomically persist the best validation model (`model_best.bpk`, `meta_best.json`) via `.staging_best/`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_best_model<B: AutodiffBackend>(
+    checkpoint_dir: &Path,
+    step: usize,
+    run_id: &str,
+    best_val_loss: f64,
+    rng_seed: u64,
+    model_config: &DepixyModelConfig,
+    model: &DepixyNet<B>,
+) -> Result<()> {
+    fs::create_dir_all(checkpoint_dir).with_context(|| {
+        format!(
+            "failed to create checkpoint directory '{}'",
+            checkpoint_dir.display()
+        )
+    })?;
+
+    let staging_dir = checkpoint_dir.join(".staging_best");
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    fs::create_dir_all(&staging_dir).with_context(|| {
+        format!(
+            "failed to create best staging directory '{}'",
+            staging_dir.display()
+        )
+    })?;
+
+    let res = (|| -> Result<()> {
+        let staging_model = staging_dir.join("model_best.bpk");
+        let mut store = BurnpackStore::from_file(&staging_model)
+            .auto_extension(false)
+            .overwrite(true);
+        model.save_into(&mut store).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to save best model burnpack to '{}': {e}",
+                staging_model.display()
+            )
+        })?;
+
+        let meta = CheckpointMeta {
+            step,
+            run_id: run_id.to_string(),
+            best_val_loss,
+            rng_seed,
+            model_config: model_config.clone(),
+            timestamp_utc: Utc::now().to_rfc3339(),
+        };
+        let staging_meta = staging_dir.join("meta_best.json");
+        fs::write(&staging_meta, serde_json::to_string_pretty(&meta)?)?;
+
+        fs::rename(&staging_model, checkpoint_dir.join("model_best.bpk"))?;
+        fs::rename(&staging_meta, checkpoint_dir.join("meta_best.json"))?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    res
+}
+
 /// Remove old checkpoints beyond `keep_last` most recent complete steps.
 pub fn prune_old_checkpoints(checkpoint_dir: &Path, keep_last: usize) -> Result<Vec<usize>> {
     let keep = keep_last.max(1);
@@ -321,27 +391,46 @@ pub fn load_model_for_validation<B: Backend>(
     target: ResumeTarget,
     device: &B::Device,
 ) -> Result<(DepixyNet<B>, CheckpointMeta)> {
-    let paths = resolve_checkpoint(checkpoint_dir, target)?;
-    let meta_bytes = fs::read_to_string(&paths.meta_path).with_context(|| {
+    let (model_path, meta_path) = match target {
+        ResumeTarget::Best => {
+            let model_path = checkpoint_dir.join("model_best.bpk");
+            let meta_path = checkpoint_dir.join("meta_best.json");
+            if !model_path.is_file() || !meta_path.is_file() {
+                bail!(
+                    "best checkpoint files not found in '{}' (expected {} and {})",
+                    checkpoint_dir.display(),
+                    model_path.display(),
+                    meta_path.display()
+                );
+            }
+            (model_path, meta_path)
+        }
+        other => {
+            let paths = resolve_checkpoint(checkpoint_dir, other)?;
+            (paths.model_path, paths.meta_path)
+        }
+    };
+
+    let meta_bytes = fs::read_to_string(&meta_path).with_context(|| {
         format!(
             "failed to read checkpoint metadata '{}'",
-            paths.meta_path.display()
+            meta_path.display()
         )
     })?;
     let meta: CheckpointMeta = serde_json::from_str(&meta_bytes)?;
 
     let mut model = DepixyNet::<B>::new(&meta.model_config, device);
-    let mut store = BurnpackStore::from_file(&paths.model_path).auto_extension(false);
+    let mut store = BurnpackStore::from_file(&model_path).auto_extension(false);
     let apply = model.load_from(&mut store).map_err(|e| {
         anyhow::anyhow!(
             "failed to load model checkpoint '{}': {e}",
-            paths.model_path.display()
+            model_path.display()
         )
     })?;
     if !apply.errors.is_empty() || !apply.missing.is_empty() {
         bail!(
             "incomplete model restore from '{}': missing={:?}, errors={:?}",
-            paths.model_path.display(),
+            model_path.display(),
             apply.missing,
             apply.errors
         );

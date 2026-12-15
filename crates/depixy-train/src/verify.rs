@@ -4,9 +4,8 @@ use anyhow::{Context, Result, bail};
 use burn::tensor::ElementConversion;
 use burn::tensor::backend::Backend;
 use depixy_data::{
-    ClipBatchData, ClipBatchLoader, ClipCacheIndex, DataLoaderConfig, VideoIndex,
-    build_fixed_cached_val_batch, build_fixed_synthetic_val_batch, build_fixed_val_batch,
-    resolve_dataset_dir,
+    ClipBatchData, ClipCacheIndex, DataLoaderConfig, VideoIndex, build_fixed_cached_val_batches,
+    build_fixed_synthetic_val_batches, build_fixed_val_batches, resolve_dataset_dir,
 };
 use depixy_model::{
     DepixyLossConfig, DepixyMetrics, DepixyNet, compute_depixy_loss, compute_depixy_metrics,
@@ -149,15 +148,8 @@ pub fn run_validation<B: Backend>(
     loader_cfg.augment.target_width = cfg.image_size as u32;
     loader_cfg.augment.target_height = cfg.image_size as u32;
 
-    let mut batches = Vec::with_capacity(cfg.num_batches);
-    if cfg.use_synthetic_for_test {
-        batches.push(build_fixed_synthetic_val_batch(&loader_cfg, cfg.seed)?);
-        if cfg.num_batches > 1 {
-            let loader = ClipBatchLoader::new_synthetic(loader_cfg)?;
-            for _ in 1..cfg.num_batches {
-                batches.push(loader.next_batch()?);
-            }
-        }
+    let batches = if cfg.use_synthetic_for_test {
+        build_fixed_synthetic_val_batches(&loader_cfg, cfg.num_batches, cfg.seed)?
     } else if let Some(cache_dir) = &cfg.cache_dir {
         let cache_idx = ClipCacheIndex::scan(cache_dir)?;
         let pool = if !cache_idx.val_clips.is_empty() {
@@ -165,30 +157,13 @@ pub fn run_validation<B: Backend>(
         } else {
             cache_idx.train_clips
         };
-        batches.push(build_fixed_cached_val_batch(&pool, &loader_cfg, cfg.seed)?);
-        if cfg.num_batches > 1 {
-            let loader = ClipBatchLoader::new_cached(pool, loader_cfg)?;
-            for _ in 1..cfg.num_batches {
-                batches.push(loader.next_batch()?);
-            }
-        }
+        build_fixed_cached_val_batches(&pool, &loader_cfg, cfg.num_batches, cfg.seed)?
     } else {
         let dataset_dir = resolve_dataset_dir(cfg.data_dir.as_deref())
             .context("failed to resolve real video dataset directory for validation")?;
         let index = VideoIndex::scan(&dataset_dir, cfg.seed)?;
-        batches.push(build_fixed_val_batch(&index, &loader_cfg, cfg.seed)?);
-        if cfg.num_batches > 1 {
-            let pool = if !index.val_videos.is_empty() {
-                index.val_videos.clone()
-            } else {
-                index.train_videos.clone()
-            };
-            let loader = ClipBatchLoader::new(pool, loader_cfg)?;
-            for _ in 1..cfg.num_batches {
-                batches.push(loader.next_batch()?);
-            }
-        }
-    }
+        build_fixed_val_batches(&index, &loader_cfg, cfg.num_batches, cfg.seed)?
+    };
 
     let summary = evaluate_batches(&model, &batches, &cfg.loss_config, Some(meta.step), device)?;
     summary.write_to_dir(&cfg.checkpoint_dir)?;

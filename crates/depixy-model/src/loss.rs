@@ -32,6 +32,32 @@ pub struct DepixyMetrics {
 ///
 /// Shapes:
 /// - `raw_reconstructed`: `[B, T, 3, H, W]`
+fn spatial_grad_l1<B: Backend>(
+    pred: &Tensor<B, 5>,
+    target: &Tensor<B, 5>,
+    masks: &Tensor<B, 5>,
+    step: usize,
+    device: &B::Device,
+) -> Tensor<B, 1> {
+    let [_, _, _, h, w] = pred.dims();
+    let axis_grad = |dim: usize, len: usize| -> Tensor<B, 1> {
+        if len <= step {
+            return Tensor::<B, 1>::zeros([1], device);
+        }
+        let d_pred =
+            pred.clone().slice_dim(dim, step..len) - pred.clone().slice_dim(dim, 0..len - step);
+        let d_targ =
+            target.clone().slice_dim(dim, step..len) - target.clone().slice_dim(dim, 0..len - step);
+        let mask = masks
+            .clone()
+            .slice_dim(dim, step..len)
+            .max_pair(masks.clone().slice_dim(dim, 0..len - step));
+        let denom = mask.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
+        ((d_pred - d_targ).abs() * mask).sum() / denom
+    };
+    axis_grad(4, w) + axis_grad(3, h)
+}
+
 /// - `targets`: `[B, T, 3, H, W]`
 /// - `masks`: `[B, T, 1, H, W]` in `[0.0, 1.0]`
 pub fn compute_depixy_loss<B: Backend>(
@@ -41,44 +67,26 @@ pub fn compute_depixy_loss<B: Backend>(
     cfg: &DepixyLossConfig,
 ) -> DepixyLossBreakdown<B> {
     let device = raw_reconstructed.device();
-    let [_, t, _, h, w] = raw_reconstructed.dims();
+    let [_, t, _, _h, _w] = raw_reconstructed.dims();
 
-    // 1. Masked Charbonnier reconstruction loss
+    // 1. Masked Charbonnier + MSE hybrid reconstruction loss (emphasizes sharp anime line art inside blocks)
     let diff = raw_reconstructed.clone() - targets.clone();
     let eps2 = cfg.charbonnier_eps * cfg.charbonnier_eps;
-    let charbonnier = (diff.clone() * diff.clone() + eps2).sqrt();
+    let diff2 = diff.clone() * diff.clone();
+    let charbonnier = (diff2.clone() + eps2).sqrt();
+    let masked_err = charbonnier + diff2.mul_scalar(0.5);
     let mask_denom = masks.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
-    let masked = (charbonnier * masks.clone()).sum() / mask_denom;
+    let masked = (masked_err * masks.clone()).sum() / mask_denom;
 
     // 2. Unmasked L1 identity preservation loss
     let inv_masks = masks.clone().neg().add_scalar(1.0);
     let unmasked_denom = inv_masks.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
     let unmasked = (diff.abs() * inv_masks).sum() / unmasked_denom;
 
-    // 3. Spatial gradient / edge preservation loss inside masked regions
-    let grad_x = if w >= 2 {
-        let dx_pred = raw_reconstructed.clone().slice_dim(4, 1..w)
-            - raw_reconstructed.clone().slice_dim(4, 0..w - 1);
-        let dx_targ = targets.clone().slice_dim(4, 1..w) - targets.clone().slice_dim(4, 0..w - 1);
-        let mask_x = masks.clone().slice_dim(4, 1..w) * masks.clone().slice_dim(4, 0..w - 1);
-        let denom_x = mask_x.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
-        ((dx_pred - dx_targ).abs() * mask_x).sum() / denom_x
-    } else {
-        Tensor::<B, 1>::zeros([1], &device)
-    };
-
-    let grad_y = if h >= 2 {
-        let dy_pred = raw_reconstructed.clone().slice_dim(3, 1..h)
-            - raw_reconstructed.clone().slice_dim(3, 0..h - 1);
-        let dy_targ = targets.clone().slice_dim(3, 1..h) - targets.clone().slice_dim(3, 0..h - 1);
-        let mask_y = masks.clone().slice_dim(3, 1..h) * masks.clone().slice_dim(3, 0..h - 1);
-        let denom_y = mask_y.clone().sum().mul_scalar(3.0).add_scalar(1e-6);
-        ((dy_pred - dy_targ).abs() * mask_y).sum() / denom_y
-    } else {
-        Tensor::<B, 1>::zeros([1], &device)
-    };
-
-    let grad = grad_x + grad_y;
+    // 3. Multi-scale spatial gradient loss (1px fine edges + 2px stroke coherence, seam-free via max_pair)
+    let grad1 = spatial_grad_l1(raw_reconstructed, targets, masks, 1, &device);
+    let grad2 = spatial_grad_l1(raw_reconstructed, targets, masks, 2, &device);
+    let grad = grad1.mul_scalar(0.6) + grad2.mul_scalar(0.4);
 
     // 4. Temporal consistency loss across consecutive frames
     let temporal = if t >= 2 {
